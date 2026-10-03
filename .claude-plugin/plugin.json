@@ -1,0 +1,13 @@
+{
+  "name": "blenderflow",
+  "version": "0.1.0",
+  "description": "Multi-agent build, review and fix loop for Blender: modeler, texturer, rigger and animator specialists, an evidence-based reviewer, and an orchestrator skill that chains them with snapshots and up to 3 fix iterations per stage.",
+  "author": {
+    "name": "Dimitri Tholen",
+    "url": "https://github.com/dimitritholen"
+  },
+  "repository": "https://github.com/dimitritholen/blenderflow",
+  "license": "MIT",
+  "keywords": ["blender", "3d", "multi-agent", "review", "modeling", "texturing", "rigging", "animation"],
+  "dependencies": ["blender-skills@blender-claude-marketplace"]
+}

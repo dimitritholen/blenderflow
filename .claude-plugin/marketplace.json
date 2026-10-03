@@ -1,0 +1,19 @@
+{
+  "name": "blenderflow-marketplace",
+  "owner": {
+    "name": "Dimitri Tholen",
+    "url": "https://github.com/dimitritholen"
+  },
+  "metadata": {
+    "description": "Private marketplace for the blenderflow plugin."
+  },
+  "allowCrossMarketplaceDependenciesOn": ["blender-claude-marketplace"],
+  "plugins": [
+    {
+      "name": "blenderflow",
+      "source": "./",
+      "description": "Multi-agent build, review and fix loop for Blender (modeler, texturer, rigger, animator, reviewer).",
+      "category": "productivity"
+    }
+  ]
+}

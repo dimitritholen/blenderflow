@@ -1,0 +1,1068 @@
+"""blenderflow helper, loaded into the running Blender by agents.
+
+Load it once per Blender session (and again after any file reload) with
+``execute_blender_code``:
+
+    import bpy, importlib.util
+    spec = importlib.util.spec_from_file_location("bf_blender", r"<path to this file>")
+    bf = importlib.util.module_from_spec(spec); spec.loader.exec_module(bf)
+    bpy.app.driver_namespace["bf"] = bf
+    result = bf.info("<run id>")
+
+Later calls fetch it with ``bf = bpy.app.driver_namespace["bf"]``.
+
+Every function returns plain JSON-serialisable data. Paths are returned with
+forward slashes, which Blender and Python accept on every OS. Nothing here
+saves over the user's file: snapshots use ``save_as_mainfile(copy=True)``.
+
+Review helpers never edit user data. Temporary objects they create carry the
+custom property ``bf_review_temp`` and are removed by ``cleanup()``.
+"""
+
+import bpy
+import bmesh
+import hashlib
+import json
+import math
+import os
+import tempfile
+import time
+from collections import deque
+
+from mathutils import Euler, Matrix, Vector
+
+TEMP_TAG = "bf_review_temp"
+_STATE = {}  # survives between execute_blender_code calls while this module is loaded
+
+
+# --------------------------------------------------------------------------
+# paths and run bookkeeping
+# --------------------------------------------------------------------------
+
+def _p(path):
+    return path.replace("\\", "/")
+
+
+def run_dir(run_id, *sub):
+    base = os.path.join(tempfile.gettempdir(), "blenderflow", run_id, *sub)
+    os.makedirs(base, exist_ok=True)
+    return _p(base)
+
+
+def info(run_id="default"):
+    """Report versions, the open file and the run directories."""
+    return {
+        "blender": bpy.app.version_string,
+        "file": _p(bpy.data.filepath),
+        "file_saved": bool(bpy.data.filepath),
+        "file_dirty": bpy.data.is_dirty,
+        "run_dir": run_dir(run_id),
+        "review_dir": run_dir(run_id, "review"),
+        "snapshot_dir": run_dir(run_id, "snapshots"),
+        "scene": bpy.context.scene.name,
+        "engine": bpy.context.scene.render.engine,
+        "fps": bpy.context.scene.render.fps / bpy.context.scene.render.fps_base,
+        "frame_range": [bpy.context.scene.frame_start, bpy.context.scene.frame_end],
+        "unit_system": bpy.context.scene.unit_settings.system,
+        "unit_scale": bpy.context.scene.unit_settings.scale_length,
+    }
+
+
+# --------------------------------------------------------------------------
+# snapshot / rollback
+# --------------------------------------------------------------------------
+
+def snapshot(run_id, label):
+    """Save a copy of the current scene to the run's snapshot dir.
+
+    The open file keeps its own path and dirty state (copy=True).
+    """
+    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    path = os.path.join(run_dir(run_id, "snapshots"), f"{label}.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path, copy=True, check_existing=False, compress=True)
+    return {"snapshot": _p(path), "bytes": os.path.getsize(path), "user_file": _p(bpy.data.filepath)}
+
+
+def rollback(snapshot_path):
+    """Reopen a snapshot. Afterwards the open file IS the snapshot copy.
+
+    Loading a file clears bpy.app.driver_namespace, so callers must re-run
+    the loader before the next helper call.
+    """
+    bpy.ops.wm.open_mainfile(filepath=snapshot_path)
+    return {"restored": _p(snapshot_path), "open_file": _p(bpy.data.filepath)}
+
+
+# --------------------------------------------------------------------------
+# scene fingerprint (reviewer proves it changed nothing)
+# --------------------------------------------------------------------------
+
+def fingerprint():
+    h = hashlib.sha1()
+    scene = bpy.context.scene
+    rows = []
+    for ob in sorted(bpy.data.objects, key=lambda o: o.name):
+        if ob.get(TEMP_TAG):
+            continue
+        row = [ob.name, ob.type, ob.data.name if ob.data else "",
+               [round(v, 5) for col in ob.matrix_world for v in col],
+               [m.name for m in getattr(ob, "modifiers", [])],
+               [s.material.name if s.material else "" for s in ob.material_slots],
+               ob.hide_viewport, ob.hide_render]
+        if ob.type == 'MESH':
+            me = ob.data
+            row += [len(me.vertices), len(me.polygons),
+                    round(sum(v.co.length for v in me.vertices), 4),
+                    [u.name for u in me.uv_layers]]
+        if ob.type == 'ARMATURE' and ob.pose:
+            row.append([[round(v, 5) for col in pb.matrix_basis for v in col] for pb in ob.pose.bones])
+        rows.append(row)
+    rows.append([scene.frame_current, scene.frame_start, scene.frame_end,
+                 scene.camera.name if scene.camera else "", scene.render.engine,
+                 scene.render.resolution_x, scene.render.resolution_y,
+                 sorted(m.name for m in bpy.data.materials), sorted(i.name for i in bpy.data.images),
+                 len(bpy.data.cameras), len(bpy.data.lights)])
+    h.update(json.dumps(rows, default=str).encode())
+    return {"fingerprint": h.hexdigest(), "objects": len(rows) - 1}
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def _objects(names):
+    if not names:
+        return [o for o in bpy.context.scene.objects if o.type == 'MESH' and not o.get(TEMP_TAG)]
+    out = []
+    for n in names:
+        ob = bpy.data.objects.get(n)
+        if ob is None:
+            raise ValueError(f"object not found: {n}")
+        out.append(ob)
+    return out
+
+
+def _world_bbox(objs):
+    dg = bpy.context.evaluated_depsgraph_get()
+    pts = []
+    for ob in objs:
+        ev = ob.evaluated_get(dg)
+        pts += [ev.matrix_world @ Vector(c) for c in ev.bound_box]
+    if not pts:
+        return Vector((0, 0, 0)), 1.0, Vector((0, 0, 0)), Vector((0, 0, 0))
+    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    center = (mn + mx) / 2
+    radius = max((mx - mn).length / 2, 1e-3)
+    return center, radius, mn, mx
+
+
+# Rotation of a viewer looking along -Z, turned to look at the target.
+VIEWS = {
+    "FRONT": Euler((math.radians(90), 0, 0)),
+    "BACK": Euler((math.radians(90), 0, math.radians(180))),
+    "RIGHT": Euler((math.radians(90), 0, math.radians(90))),
+    "LEFT": Euler((math.radians(90), 0, math.radians(-90))),
+    "TOP": Euler((0, 0, 0)),
+    "BOTTOM": Euler((math.radians(180), 0, 0)),
+    "PERSP": Euler((math.radians(62), 0, math.radians(35))),
+    "PERSP_BACK": Euler((math.radians(62), 0, math.radians(215))),
+}
+
+
+def _mark_temp(ob):
+    ob[TEMP_TAG] = True
+    if ob.data is not None:
+        ob.data[TEMP_TAG] = True
+    return ob
+
+
+# --------------------------------------------------------------------------
+# renders (deterministic evidence, no UI dependency)
+# --------------------------------------------------------------------------
+
+def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16,
+                frame=None, ortho=None, add_light_if_dark=True):
+    """Render the targets from a temporary camera and save a PNG.
+
+    engine: None keeps the scene engine; "BLENDER_WORKBENCH" gives fast solid
+    shading for geometry checks. Ortho views default to orthographic cameras.
+    Every touched setting is restored and the temporary camera/light removed.
+    """
+    scene = bpy.context.scene
+    r = scene.render
+    saved = {
+        "camera": scene.camera, "engine": r.engine, "rx": r.resolution_x, "ry": r.resolution_y,
+        "pct": r.resolution_percentage, "fp": r.filepath, "fmt": r.image_settings.file_format,
+        "frame": scene.frame_current, "film": r.film_transparent,
+        "eevee": scene.eevee.taa_render_samples,
+        "cycles": scene.cycles.samples if hasattr(scene, "cycles") else None,
+        "wb_light": scene.display.shading.light, "wb_color": scene.display.shading.color_type,
+    }
+    temps = []
+    try:
+        if frame is not None:
+            scene.frame_set(frame)
+        objs = _objects(names)
+        center, radius, _, _ = _world_bbox(objs)
+        rot = VIEWS[view.upper()]
+        look = rot.to_matrix() @ Vector((0, 0, -1))
+        cam_data = bpy.data.cameras.new("bf_review_cam")
+        cam = _mark_temp(bpy.data.objects.new("bf_review_cam", cam_data))
+        scene.collection.objects.link(cam)
+        temps.append(cam)
+        is_ortho = ortho if ortho is not None else not view.upper().startswith("PERSP")
+        if is_ortho:
+            cam_data.type = 'ORTHO'
+            cam_data.ortho_scale = radius * 2.3
+            dist = radius * 4
+        else:
+            cam_data.lens = 50
+            fov = cam_data.angle
+            dist = radius / math.sin(fov / 2) * 1.05
+        cam_data.clip_end = max(1000.0, dist * 4)
+        cam_data.clip_start = min(0.01, radius / 100)
+        cam.matrix_world = Matrix.Translation(center - look * dist) @ rot.to_matrix().to_4x4()
+        scene.camera = cam
+
+        if engine:
+            r.engine = engine
+        if r.engine == 'BLENDER_WORKBENCH':
+            scene.display.shading.light = 'STUDIO'
+            scene.display.shading.color_type = 'MATERIAL'
+        lit = any(o.type == 'LIGHT' and not o.hide_render for o in scene.objects)
+        world_bright = False
+        w = scene.world
+        if w and w.node_tree:
+            bg = next((n for n in w.node_tree.nodes if n.type == 'BACKGROUND'), None)
+            if bg and not bg.inputs['Color'].is_linked:
+                c = bg.inputs['Color'].default_value
+                world_bright = (c[0] + c[1] + c[2]) * bg.inputs['Strength'].default_value > 0.6
+            elif bg:
+                world_bright = True
+        if add_light_if_dark and r.engine != 'BLENDER_WORKBENCH' and not lit and not world_bright:
+            ld = bpy.data.lights.new("bf_review_sun", 'SUN')
+            ld.energy = 3.0
+            sun = _mark_temp(bpy.data.objects.new("bf_review_sun", ld))
+            sun.rotation_euler = Euler((math.radians(50), 0, math.radians(30)))
+            scene.collection.objects.link(sun)
+            temps.append(sun)
+
+        r.resolution_x = res
+        r.resolution_y = res
+        r.resolution_percentage = 100
+        r.image_settings.file_format = 'PNG'
+        r.film_transparent = False
+        scene.eevee.taa_render_samples = samples
+        if hasattr(scene, "cycles"):
+            scene.cycles.samples = samples
+        r.filepath = path
+        t = time.time()
+        bpy.ops.render.render(write_still=True)
+        return {"path": _p(path), "view": view, "engine": r.engine, "seconds": round(time.time() - t, 2),
+                "temp_light_added": len(temps) > 1}
+    finally:
+        scene.camera = saved["camera"]
+        r.engine = saved["engine"]
+        r.resolution_x, r.resolution_y, r.resolution_percentage = saved["rx"], saved["ry"], saved["pct"]
+        r.filepath, r.image_settings.file_format, r.film_transparent = saved["fp"], saved["fmt"], saved["film"]
+        scene.eevee.taa_render_samples = saved["eevee"]
+        if saved["cycles"] is not None:
+            scene.cycles.samples = saved["cycles"]
+        scene.display.shading.light, scene.display.shading.color_type = saved["wb_light"], saved["wb_color"]
+        if scene.frame_current != saved["frame"]:
+            scene.frame_set(saved["frame"])
+        for ob in temps:
+            data = ob.data
+            bpy.data.objects.remove(ob, do_unlink=True)
+            if isinstance(data, bpy.types.Camera):
+                bpy.data.cameras.remove(data)
+            elif isinstance(data, bpy.types.Light):
+                bpy.data.lights.remove(data)
+
+
+def render_views(run_id, prefix, names=None, views=("FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM", "PERSP"),
+                 engine="BLENDER_WORKBENCH", res=700, samples=16, frame=None):
+    out = []
+    for v in views:
+        path = os.path.join(run_dir(run_id, "review"), f"{prefix}_{v.lower()}.png")
+        out.append(render_view(path, names, v, engine=engine, res=res, samples=samples, frame=frame))
+    return out
+
+
+# --------------------------------------------------------------------------
+# viewport captures (wireframe, face orientation, UV editor)
+# Two-call protocol: viewport_setup() in one execute call, viewport_capture()
+# in the NEXT call. Blender only redraws between calls.
+# --------------------------------------------------------------------------
+
+def _view3d():
+    best = None
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D' and (best is None or area.width * area.height > best[1].width * best[1].height):
+                best = (win, area)
+    if best is None:
+        raise RuntimeError("no 3D viewport open")
+    return best
+
+
+def viewport_setup(names=None, view="FRONT", shading="SOLID", face_orientation=False,
+                   wireframe_overlay=False, xray=False):
+    win, area = _view3d()
+    space = area.spaces.active
+    r3d = space.region_3d
+    if "viewport" not in _STATE:
+        _STATE["viewport"] = {
+            "shading": space.shading.type, "fo": space.overlay.show_face_orientation,
+            "wire": space.overlay.show_wireframes, "xray": space.shading.show_xray,
+            "persp": r3d.view_perspective, "rot": tuple(r3d.view_rotation),
+            "loc": tuple(r3d.view_location), "dist": r3d.view_distance,
+            "ui": space.show_region_ui,
+        }
+    center, radius, _, _ = _world_bbox(_objects(names))
+    r3d.view_rotation = VIEWS[view.upper()].to_quaternion()
+    r3d.view_perspective = 'PERSP' if view.upper().startswith("PERSP") else 'ORTHO'
+    r3d.view_location = center
+    r3d.view_distance = radius * 2.6
+    space.shading.type = shading
+    space.shading.show_xray = xray
+    space.overlay.show_face_orientation = face_orientation
+    space.overlay.show_wireframes = wireframe_overlay
+    space.show_region_ui = False
+    area.tag_redraw()
+    return {"ready": True, "next": "call viewport_capture(path) in a separate execute_blender_code call"}
+
+
+def viewport_capture(path):
+    win, area = _view3d()
+    with bpy.context.temp_override(window=win, area=area):
+        bpy.ops.screen.screenshot_area(filepath=path)
+    size = os.path.getsize(path)
+    return {"path": _p(path), "bytes": size, "suspect_blank": size < 2000}
+
+
+def viewport_restore():
+    st = _STATE.pop("viewport", None)
+    if not st:
+        return {"restored": False}
+    win, area = _view3d()
+    space = area.spaces.active
+    r3d = space.region_3d
+    space.shading.type = st["shading"]
+    space.overlay.show_face_orientation = st["fo"]
+    space.overlay.show_wireframes = st["wire"]
+    space.shading.show_xray = st["xray"]
+    r3d.view_perspective = st["persp"]
+    r3d.view_rotation = st["rot"]
+    r3d.view_location = st["loc"]
+    r3d.view_distance = st["dist"]
+    space.show_region_ui = st["ui"]
+    area.tag_redraw()
+    return {"restored": True}
+
+
+# --------------------------------------------------------------------------
+# geometry
+# --------------------------------------------------------------------------
+
+def mesh_report(names=None, evaluated=False):
+    """Topology and transform checks per mesh object."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    unit = bpy.context.scene.unit_settings.scale_length
+    out = []
+    for ob in _objects(names):
+        if ob.type != 'MESH':
+            continue
+        bm = bmesh.new()
+        if evaluated:
+            bm.from_object(ob, dg)
+        else:
+            bm.from_mesh(ob.data)
+        bm.verts.ensure_lookup_table()
+        boundary = sum(1 for e in bm.edges if e.is_boundary)
+        nonmanifold = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+        wire = sum(1 for e in bm.edges if e.is_wire)
+        loose = sum(1 for v in bm.verts if not v.link_edges)
+        flipped_edges = 0
+        for e in bm.edges:
+            if len(e.link_faces) == 2:
+                f1, f2 = e.link_faces
+                l1 = next(l for l in f1.loops if l.edge == e)
+                l2 = next(l for l in f2.loops if l.edge == e)
+                if l1.vert == l2.vert:
+                    flipped_edges += 1
+        ngons = sum(1 for f in bm.faces if len(f.verts) > 4)
+        tris = sum(1 for f in bm.faces if len(f.verts) == 3)
+        quads = sum(1 for f in bm.faces if len(f.verts) == 4)
+        degenerate = sum(1 for f in bm.faces if f.calc_area() < 1e-10)
+        poles = sum(1 for v in bm.verts if not v.is_boundary and len(v.link_edges) in (3, 5, 6, 7, 8) and v.link_faces)
+        high_poles = sum(1 for v in bm.verts if len(v.link_edges) >= 6)
+        doubles = bmesh.ops.find_doubles(bm, verts=bm.verts, dist=1e-5)["targetmap"]
+        closed = boundary == 0 and nonmanifold == 0 and wire == 0
+        volume = bm.calc_volume(signed=True) if closed and bm.faces else None
+        tri_count = sum(len(f.verts) - 2 for f in bm.faces)
+        bm.free()
+
+        loc, rot, scl = ob.matrix_basis.decompose()
+        eul = ob.rotation_euler if ob.rotation_mode not in ('QUATERNION', 'AXIS_ANGLE') else rot.to_euler()
+        center, _, mn, mx = _world_bbox([ob])
+        origin = ob.matrix_world.translation
+        dims = [round(d * unit, 4) for d in ob.dimensions]
+        out.append({
+            "object": ob.name,
+            "verts": len(ob.data.vertices), "faces": len(ob.data.polygons), "tris": tri_count,
+            "evaluated": evaluated,
+            "modifiers": [f"{m.type}:{m.name}" for m in ob.modifiers],
+            "boundary_edges": boundary, "nonmanifold_edges": nonmanifold, "wire_edges": wire,
+            "loose_verts": loose, "inconsistent_normal_edges": flipped_edges,
+            "inside_out": (volume is not None and volume < 0),
+            "closed": closed, "signed_volume": round(volume, 6) if volume is not None else None,
+            "ngons": ngons, "tris_faces": tris, "quads": quads, "degenerate_faces": degenerate,
+            "poles": poles, "poles_6plus": high_poles, "duplicate_verts": len(doubles),
+            "scale": [round(s, 4) for s in ob.scale], "unapplied_scale": any(abs(s - 1) > 1e-4 for s in ob.scale),
+            "negative_scale": any(s < 0 for s in ob.scale),
+            "rotation_deg": [round(math.degrees(a), 2) for a in eul],
+            "unapplied_rotation": any(abs(a) > 1e-4 for a in eul),
+            "dimensions_m": dims,
+            "bbox_min": [round(v, 4) for v in mn], "bbox_max": [round(v, 4) for v in mx],
+            "origin": [round(v, 4) for v in origin],
+            "origin_offset_from_bottom_center": [round(origin.x - center.x, 4), round(origin.y - center.y, 4),
+                                                 round(origin.z - mn.z, 4)],
+            "parent": ob.parent.name if ob.parent else None,
+        })
+    return out
+
+
+# --------------------------------------------------------------------------
+# UVs
+# --------------------------------------------------------------------------
+
+def _uv_islands(bm, uv):
+    parent = list(range(len(bm.faces)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for e in bm.edges:
+        if len(e.link_faces) != 2:
+            continue
+        f1, f2 = e.link_faces
+        l1 = next(l for l in f1.loops if l.edge == e)
+        l2 = next(l for l in f2.loops if l.edge == e)
+        a1, b1 = l1[uv].uv, l1.link_loop_next[uv].uv
+        a2, b2 = l2[uv].uv, l2.link_loop_next[uv].uv
+        if ((a1 - b2).length < 1e-5 and (b1 - a2).length < 1e-5) or ((a1 - a2).length < 1e-5 and (b1 - b2).length < 1e-5):
+            ra, rb = find(f1.index), find(f2.index)
+            if ra != rb:
+                parent[ra] = rb
+    return [find(i) for i in range(len(bm.faces))]
+
+
+def _raster(tris_by_island, res):
+    """Rasterise UV triangles. Returns owner grid (-1 empty, -2 overlap) and overlap count."""
+    owner = [-1] * (res * res)
+    hits = [0] * (res * res)
+    overlap_cells = 0
+    for isl, tris in tris_by_island.items():
+        for (a, b, c) in tris:
+            minx = max(int(min(a.x, b.x, c.x) * res), 0)
+            maxx = min(int(max(a.x, b.x, c.x) * res), res - 1)
+            miny = max(int(min(a.y, b.y, c.y) * res), 0)
+            maxy = min(int(max(a.y, b.y, c.y) * res), res - 1)
+            den = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y)
+            if abs(den) < 1e-14:
+                continue
+            # The jitter keeps sample points off shared edges, so neighbouring
+            # triangles never both claim a cell and fake an overlap.
+            for y in range(miny, maxy + 1):
+                py = (y + 0.5 + 1.37e-4) / res
+                for x in range(minx, maxx + 1):
+                    px = (x + 0.5 + 2.71e-4) / res
+                    w1 = ((b.y - c.y) * (px - c.x) + (c.x - b.x) * (py - c.y)) / den
+                    w2 = ((c.y - a.y) * (px - c.x) + (a.x - c.x) * (py - c.y)) / den
+                    if w1 >= 0 and w2 >= 0 and w1 + w2 <= 1:
+                        i = y * res + x
+                        hits[i] += 1
+                        if hits[i] == 2:
+                            overlap_cells += 1
+                        owner[i] = isl if hits[i] == 1 else -2
+    return owner, overlap_cells
+
+
+def _min_gap(owner, res):
+    """Multi-source BFS over empty cells. Returns (gap in cells, dist grid)."""
+    dist = [-1] * (res * res)
+    src = [-1] * (res * res)
+    q = deque()
+    for i, o in enumerate(owner):
+        if o >= 0 or o == -2:
+            dist[i] = 0
+            src[i] = o
+            q.append(i)
+    best = None
+    while q:
+        i = q.popleft()
+        x, y = i % res, i // res
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if 0 <= nx < res and 0 <= ny < res:
+                j = ny * res + nx
+                if dist[j] == -1:
+                    dist[j] = dist[i] + 1
+                    src[j] = src[i]
+                    q.append(j)
+                elif src[j] != src[i] and src[i] >= 0 and src[j] >= 0:
+                    gap = dist[i] + dist[j] - 1
+                    if best is None or gap < best:
+                        best = gap
+    return best, dist
+
+
+def uv_report(names=None, res=256):
+    """UV layers, stretch, overlap, island margin and out-of-bounds checks."""
+    out = []
+    for ob in _objects(names):
+        if ob.type != 'MESH':
+            continue
+        me = ob.data
+        row = {"object": ob.name, "uv_layers": [u.name for u in me.uv_layers]}
+        if not me.uv_layers:
+            row["error"] = "no UV map"
+            out.append(row)
+            continue
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bm.faces.ensure_lookup_table()
+        uv = bm.loops.layers.uv.active
+        total3d = sum(f.calc_area() for f in bm.faces) or 1.0
+        uv_areas = []
+        oob = 0
+        for f in bm.faces:
+            pts = [l[uv].uv.copy() for l in f.loops]
+            a = 0.0
+            for i in range(len(pts)):
+                p, q = pts[i], pts[(i + 1) % len(pts)]
+                a += p.x * q.y - q.x * p.y
+            uv_areas.append(abs(a) / 2)
+            if any(p.x < -1e-4 or p.x > 1.0001 or p.y < -1e-4 or p.y > 1.0001 for p in pts):
+                oob += 1
+        totaluv = sum(uv_areas) or 1e-12
+        stretched = []
+        zero_uv = 0
+        stretched_area = 0.0
+        for f, ua in zip(bm.faces, uv_areas):
+            a3 = f.calc_area()
+            if a3 < 1e-12:
+                continue
+            if ua < 1e-12:
+                zero_uv += 1
+                stretched_area += a3
+                continue
+            ratio = (ua / totaluv) / (a3 / total3d)
+            if ratio < 0.5 or ratio > 2.0:
+                stretched_area += a3
+                stretched.append((round(ratio, 3), f.index))
+        stretched.sort(key=lambda t: abs(math.log(t[0])), reverse=True)
+        isl = _uv_islands(bm, uv)
+        tris_by_island = {}
+        for f in bm.faces:
+            pts = [l[uv].uv.copy() for l in f.loops]
+            for i in range(1, len(pts) - 1):
+                tris_by_island.setdefault(isl[f.index], []).append((pts[0], pts[i], pts[i + 1]))
+        bm.free()
+        owner, overlap = _raster(tris_by_island, res)
+        gap, _ = _min_gap(owner, res)
+        covered = sum(1 for o in owner if o != -1)
+        row.update({
+            "faces": len(me.polygons), "islands": len(set(isl)),
+            "uv_coverage_pct": round(100 * covered / (res * res), 2),
+            "overlap_pct_of_uv_area": round(100 * overlap / max(covered, 1), 2),
+            "stretched_faces": len(stretched), "stretched_area_pct": round(100 * stretched_area / total3d, 2),
+            "worst_stretch_ratios": stretched[:5], "zero_area_uv_faces": zero_uv,
+            "out_of_bounds_faces": oob,
+            "min_island_gap_uv": round(gap / res, 5) if gap is not None else None,
+            "gap_resolution_uv": round(1 / res, 5),
+        })
+        out.append(row)
+    return out
+
+
+# --------------------------------------------------------------------------
+# materials and textures
+# --------------------------------------------------------------------------
+
+_NONCOLOR_SOCKETS = {"Roughness", "Metallic", "Normal", "Alpha", "Specular IOR Level", "Transmission Weight",
+                     "Coat Weight", "Coat Roughness", "Sheen Weight", "Subsurface Weight", "Anisotropic",
+                     "Height", "Strength", "Displacement", "Fac"}
+_COLOR_SOCKETS = {"Base Color", "Emission Color", "Color", "Subsurface Color", "Sheen Tint", "Coat Tint",
+                  "Specular Tint"}
+
+
+def _downstream_sockets(node, depth=0):
+    """Follow links through reroutes/normal-map/bump/separate nodes to the sockets that consume the data."""
+    out = []
+    if depth > 6:
+        return out
+    for o in node.outputs:
+        for link in o.links:
+            to = link.to_node
+            if to.type in ('REROUTE',):
+                out += _downstream_sockets(to, depth + 1)
+            elif to.type in ('NORMAL_MAP', 'BUMP', 'DISPLACEMENT'):
+                out.append(f"{to.type}:{link.to_socket.name}")
+            else:
+                out.append(link.to_socket.name)
+    return out
+
+
+def material_report(names=None):
+    """Slot assignment, image paths, colour spaces and node wiring per object."""
+    out = []
+    for ob in _objects(names):
+        row = {"object": ob.name, "slots": [], "issues": []}
+        used = {}
+        if ob.type == 'MESH':
+            for p in ob.data.polygons:
+                used[p.material_index] = used.get(p.material_index, 0) + 1
+        nslots = len(ob.material_slots)
+        if nslots == 0:
+            row["issues"].append("no material slots")
+        for idx, cnt in used.items():
+            if idx >= max(nslots, 1) and nslots:
+                row["issues"].append(f"{cnt} faces use material index {idx} but only {nslots} slots")
+        for i, s in enumerate(ob.material_slots):
+            mat = s.material
+            info = {"index": i, "material": mat.name if mat else None, "link": s.link, "faces": used.get(i, 0),
+                    "images": []}
+            if mat is None:
+                row["issues"].append(f"slot {i} is empty")
+            elif used.get(i, 0) == 0 and ob.type == 'MESH':
+                row["issues"].append(f"slot {i} ({mat.name}) is assigned to no faces")
+            if mat and mat.node_tree:
+                out_nodes = [n for n in mat.node_tree.nodes if n.type == 'OUTPUT_MATERIAL']
+                if not out_nodes or not any(n.inputs['Surface'].is_linked for n in out_nodes):
+                    row["issues"].append(f"{mat.name}: material output Surface not connected")
+                for n in mat.node_tree.nodes:
+                    if n.type != 'TEX_IMAGE':
+                        continue
+                    img = n.image
+                    consumers = _downstream_sockets(n)
+                    entry = {"node": n.name, "image": img.name if img else None, "consumers": consumers}
+                    if img is None:
+                        row["issues"].append(f"{mat.name}/{n.name}: image texture node has no image")
+                    else:
+                        fp = bpy.path.abspath(img.filepath) if img.filepath else ""
+                        exists = bool(img.packed_file) or img.source == 'GENERATED' or (fp and os.path.exists(fp))
+                        cs = img.colorspace_settings.name
+                        entry.update({"filepath": _p(fp), "exists": exists, "packed": bool(img.packed_file),
+                                      "source": img.source, "colorspace": cs, "size": list(img.size)})
+                        if not exists:
+                            row["issues"].append(f"{mat.name}/{img.name}: missing file {_p(fp)}")
+                        data_use = any(c.split(":")[-1] in _NONCOLOR_SOCKETS or c.startswith(("NORMAL_MAP", "BUMP", "DISPLACEMENT")) for c in consumers)
+                        color_use = any(c in _COLOR_SOCKETS for c in consumers)
+                        if data_use and not color_use and cs not in ("Non-Color", "Raw", "Linear Rec.709", "Generic Data"):
+                            row["issues"].append(f"{mat.name}/{img.name}: drives {consumers} but colorspace is {cs} (expect Non-Color)")
+                        if color_use and not data_use and cs in ("Non-Color", "Raw", "Generic Data"):
+                            row["issues"].append(f"{mat.name}/{img.name}: drives colour {consumers} but colorspace is {cs} (expect sRGB)")
+                    info["images"].append(entry)
+            row["slots"].append(info)
+        out.append(row)
+    return out
+
+
+def texture_padding_report(names=None, max_res=512):
+    """Heuristic seam-bleed check for image textures: fraction of texels just
+    outside UV islands (1-4 px) that still hold background colour.
+
+    High values mean the texture has little or no edge padding/dilation, so
+    mip-mapping will bleed background colour into seams.
+    """
+    out = []
+    for ob in _objects(names):
+        if ob.type != 'MESH' or not ob.data.uv_layers:
+            continue
+        images = []
+        for s in ob.material_slots:
+            if s.material and s.material.node_tree:
+                images += [n.image for n in s.material.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image
+                           and n.image.size[0] > 0 and "Color" in "".join(_downstream_sockets(n))]
+        if not images:
+            out.append({"object": ob.name, "result": "n.a. (no colour image textures)"})
+            continue
+        bm = bmesh.new()
+        bm.from_mesh(ob.data)
+        uv = bm.loops.layers.uv.active
+        tris = {0: []}
+        for f in bm.faces:
+            pts = [l[uv].uv.copy() for l in f.loops]
+            for i in range(1, len(pts) - 1):
+                tris[0].append((pts[0], pts[i], pts[i + 1]))
+        bm.free()
+        for img in {i.name: i for i in images}.values():
+            w, h = img.size
+            res = min(max_res, w, h)
+            owner, _ = _raster(tris, res)
+            _, dist = _min_gap(owner, res)
+            px = list(img.pixels[:])
+
+            def texel(cx, cy):
+                ix = min(int((cx + 0.5) / res * w), w - 1)
+                iy = min(int((cy + 0.5) / res * h), h - 1)
+                k = (iy * w + ix) * 4
+                return px[k:k + 4]
+
+            far = [texel(i % res, i // res) for i, d in enumerate(dist) if d > 16][:4000]
+            if not far:
+                out.append({"object": ob.name, "image": img.name, "result": "n.a. (UVs fill the texture)"})
+                continue
+            bg = [sorted(c[k] for c in far)[len(far) // 2] for k in range(4)]
+            ring = [texel(i % res, i // res) for i, d in enumerate(dist) if 1 <= d <= max(1, round(4 * res / w))]
+            same = sum(1 for c in ring if sum(abs(c[k] - bg[k]) for k in range(4)) < 0.03)
+            out.append({"object": ob.name, "image": img.name, "size": [w, h],
+                        "background_rgba": [round(v, 3) for v in bg],
+                        "ring_texels": len(ring),
+                        "unpadded_ring_fraction": round(same / max(len(ring), 1), 3)})
+    return out
+
+
+# --------------------------------------------------------------------------
+# rigging
+# --------------------------------------------------------------------------
+
+def _side(name):
+    n = name.lower()
+    for l, r in ((".l", ".r"), ("_l", "_r"), ("-l", "-r"), ("left", "right")):
+        if n.endswith(l) or (l == "left" and "left" in n):
+            return "L", l
+        if n.endswith(r) or (r == "right" and "right" in n):
+            return "R", r
+    return None, None
+
+
+def rig_report(armature, meshes=None, max_influences=4):
+    arm = bpy.data.objects[armature]
+    bones = arm.data.bones
+    deform = [b.name for b in bones if b.use_deform]
+    names = [b.name for b in bones]
+    issues = []
+    roots = [b.name for b in bones if b.parent is None]
+    default_named = [n for n in names if n.startswith("Bone")]
+    conventions = {s for s in (_side(n)[1] for n in names) if s}
+    if len({c.strip(".-_") for c in conventions}) > 1 or len(conventions) > 2:
+        issues.append(f"mixed side-suffix conventions: {sorted(conventions)}")
+    lefts = {n for n in names if _side(n)[0] == "L"}
+    unmatched = []
+    for n in lefts:
+        swapped = (n.replace(".L", ".R").replace("_L", "_R").replace(".l", ".r").replace("_l", "_r")
+                   .replace("Left", "Right").replace("left", "right"))
+        if swapped not in names:
+            unmatched.append(n)
+    if meshes is None:
+        meshes = [o.name for o in bpy.data.objects if o.type == 'MESH' and
+                  any(m.type == 'ARMATURE' and m.object == arm for m in o.modifiers)]
+    mesh_rows = []
+    for mn in meshes:
+        ob = bpy.data.objects[mn]
+        mods = [m for m in ob.modifiers if m.type == 'ARMATURE' and m.object == arm]
+        vg_names = {g.index: g.name for g in ob.vertex_groups}
+        deform_set = set(deform)
+        unweighted, over_influence, not_normalized = 0, 0, 0
+        for v in ob.data.vertices:
+            ws = [g.weight for g in v.groups if vg_names.get(g.group) in deform_set and g.weight > 1e-4]
+            if not ws:
+                unweighted += 1
+            if len(ws) > max_influences:
+                over_influence += 1
+            if ws and abs(sum(ws) - 1) > 0.02:
+                not_normalized += 1
+        mesh_rows.append({
+            "mesh": mn, "armature_modifier": bool(mods), "parent": ob.parent.name if ob.parent else None,
+            "verts": len(ob.data.vertices), "unweighted_verts": unweighted,
+            f"verts_over_{max_influences}_influences": over_influence, "not_normalized_verts": not_normalized,
+            "groups_without_bone": sorted(set(vg_names.values()) - set(names)),
+            "deform_bones_without_group": sorted(deform_set - set(vg_names.values())),
+        })
+    ik = []
+    for pb in arm.pose.bones:
+        for c in pb.constraints:
+            if c.type == 'IK':
+                ik.append({"bone": pb.name, "target": c.target.name if c.target else None,
+                           "subtarget": c.subtarget, "pole": c.pole_target.name if c.pole_target else None,
+                           "chain_count": c.chain_count})
+    return {"armature": armature, "bones": len(names), "deform_bones": len(deform), "roots": roots,
+            "hierarchy": {b.name: b.parent.name if b.parent else None for b in bones},
+            "default_named_bones": default_named, "unmatched_left_bones": unmatched,
+            "issues": issues, "meshes": mesh_rows, "ik_constraints": ik,
+            "pose_position": arm.data.pose_position}
+
+
+def _save_pose(arm):
+    return {pb.name: (pb.location.copy(), pb.rotation_quaternion.copy(), pb.rotation_euler.copy(),
+                      pb.rotation_axis_angle[:], pb.scale.copy()) for pb in arm.pose.bones}
+
+
+def _load_pose(arm, saved):
+    for pb in arm.pose.bones:
+        if pb.name in saved:
+            loc, q, e, aa, s = saved[pb.name]
+            pb.location, pb.rotation_quaternion, pb.rotation_euler = loc, q, e
+            pb.rotation_axis_angle = aa
+            pb.scale = s
+
+
+def _joint_spread(mesh_ob, arm, bone_name, dg, ids=None):
+    """Mean distance of the verts around a joint to the joint pivot (the bone head).
+
+    A rigid rotation about the pivot keeps this distance, so a drop when posed
+    means the skin collapses at the joint (volume loss, candy-wrapper twist).
+    ids: the vertex set chosen at rest; pass it back in for the posed measure.
+    """
+    ev = mesh_ob.evaluated_get(dg)
+    me = ev.to_mesh()
+    pb = arm.pose.bones[bone_name]
+    head = arm.matrix_world @ pb.head
+    reach = (pb.tail - pb.head).length * 0.35
+    mw = ev.matrix_world
+    if ids is None:
+        ids = [v.index for v in me.vertices if (mw @ v.co - head).length < max(reach, 1e-4) * 1.6]
+    d = [(mw @ me.vertices[i].co - head).length for i in ids if i < len(me.vertices)]
+    ev.to_mesh_clear()
+    return ids, (sum(d) / len(d) if d else None)
+
+
+def pose_test(run_id, armature, poses, mesh=None, prefix="pose", render=True):
+    """Apply test poses one at a time, measure joint thickness change and render.
+
+    poses: {"label": {"bone": [rx, ry, rz] degrees (XYZ euler, local)}}
+    Restores the original pose afterwards. thickness_ratio is the posed/rest
+    mean distance of the joint's verts to the joint pivot; below 0.85 suggests
+    volume loss or candy-wrapper collapse at that joint.
+    """
+    arm = bpy.data.objects[armature]
+    mesh_ob = bpy.data.objects[mesh] if mesh else next(
+        (o for o in bpy.data.objects if o.type == 'MESH' and any(m.type == 'ARMATURE' and m.object == arm for m in o.modifiers)), None)
+    saved = _save_pose(arm)
+    saved_modes = {pb.name: pb.rotation_mode for pb in arm.pose.bones}
+    results = []
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        for label, spec in poses.items():
+            _load_pose(arm, saved)
+            dg.update()
+            rest = {b: _joint_spread(mesh_ob, arm, b, dg) for b in spec} if mesh_ob else {}
+            for b, deg in spec.items():
+                pb = arm.pose.bones[b]
+                pb.rotation_mode = 'XYZ'
+                pb.rotation_euler = Euler([math.radians(a) for a in deg])
+            dg.update()
+            posed = {b: _joint_spread(mesh_ob, arm, b, dg, rest[b][0])[1] for b in spec} if mesh_ob else {}
+            row = {"pose": label, "bones": spec, "joint_verts": {b: len(rest[b][0]) for b in rest},
+                   "thickness_ratio": {b: (round(posed[b] / rest[b][1], 3) if rest.get(b) and rest[b][1] and posed.get(b) else None)
+                                       for b in spec}}
+            if render and mesh_ob:
+                path = os.path.join(run_dir(run_id, "review"), f"{prefix}_{label}.png")
+                row["render"] = render_view(path, [mesh_ob.name], "PERSP", engine="BLENDER_WORKBENCH", res=700)["path"]
+            results.append(row)
+    finally:
+        _load_pose(arm, saved)
+        for pb in arm.pose.bones:
+            pb.rotation_mode = saved_modes[pb.name]
+        bpy.context.view_layer.update()
+    return {"armature": armature, "mesh": mesh_ob.name if mesh_ob else None, "results": results,
+            "rest_pose_restored": True}
+
+
+def ik_test(armature, offset=(0.0, 0.0, 0.15)):
+    """Move each IK target by offset and report how far the chain tip ends from it. Restores targets."""
+    arm = bpy.data.objects[armature]
+    out = []
+    for pb in arm.pose.bones:
+        for c in pb.constraints:
+            if c.type != 'IK' or not c.target:
+                continue
+            tgt = c.target
+            if tgt == arm and c.subtarget:
+                tpb = arm.pose.bones[c.subtarget]
+                orig = tpb.location.copy()
+                tpb.location = orig + Vector(offset)
+                bpy.context.view_layer.update()
+                goal = arm.matrix_world @ tpb.head
+            else:
+                orig = tgt.location.copy()
+                tgt.location = orig + Vector(offset)
+                bpy.context.view_layer.update()
+                goal = tgt.matrix_world.translation
+            tip = arm.matrix_world @ arm.pose.bones[pb.name].tail
+            out.append({"bone": pb.name, "target": tgt.name, "subtarget": c.subtarget,
+                        "tip_to_target_m": round((tip - goal).length, 4)})
+            if tgt == arm and c.subtarget:
+                arm.pose.bones[c.subtarget].location = orig
+            else:
+                tgt.location = orig
+            bpy.context.view_layer.update()
+    return out
+
+
+# --------------------------------------------------------------------------
+# animation
+# --------------------------------------------------------------------------
+
+def _fcurves(idb):
+    ad = getattr(idb, "animation_data", None)
+    if not ad or not ad.action:
+        return []
+    try:
+        from bpy_extras.anim_utils import action_get_channelbag_for_slot
+        cb = action_get_channelbag_for_slot(ad.action, ad.action_slot)
+        return list(cb.fcurves) if cb else []
+    except ImportError:
+        return list(getattr(ad.action, "fcurves", []))
+
+
+def anim_report(names=None, spike_k=8.0, loop=False, loop_tol=1e-3):
+    """Frame range/fps, key ranges, F-curve spikes, popping and loop seams."""
+    scene = bpy.context.scene
+    fs, fe = scene.frame_start, scene.frame_end
+    objs = [bpy.data.objects[n] for n in names] if names else [o for o in scene.objects if _fcurves(o)]
+    rows = []
+    for ob in objs:
+        curves = _fcurves(ob)
+        if not curves:
+            rows.append({"object": ob.name, "fcurves": 0})
+            continue
+        keys = [k.co.x for fc in curves for k in fc.keyframe_points]
+        spikes, pops, seams = [], [], []
+        for fc in curves:
+            vals = [fc.evaluate(f) for f in range(fs, fe + 1)]
+            if len(vals) < 4:
+                continue
+            d1 = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
+            d2 = [d1[i + 1] - d1[i] for i in range(len(d1) - 1)]
+            med2 = sorted(abs(x) for x in d2)[len(d2) // 2] + 1e-6
+            med1 = sorted(abs(x) for x in d1)[len(d1) // 2] + 1e-6
+            label = f"{fc.data_path}[{fc.array_index}]"
+            for i, x in enumerate(d2):
+                if abs(x) > spike_k * med2 and abs(x) > 1e-3:
+                    spikes.append({"curve": label, "frame": fs + i + 1, "accel": round(x, 4), "median": round(med2, 5)})
+            for i, x in enumerate(d1):
+                if abs(x) > spike_k * med1 and abs(x) > 1e-3:
+                    pops.append({"curve": label, "frames": [fs + i, fs + i + 1], "jump": round(x, 4)})
+            if loop:
+                dv = abs(vals[0] - vals[-1])
+                dd = abs(d1[0] - d1[-1])
+                if dv > loop_tol or dd > loop_tol * 10:
+                    seams.append({"curve": label, "start": round(vals[0], 4), "end": round(vals[-1], 4),
+                                  "velocity_start": round(d1[0], 4), "velocity_end": round(d1[-1], 4)})
+        spikes.sort(key=lambda s: abs(s["accel"]) / s["median"], reverse=True)
+        rows.append({"object": ob.name, "fcurves": len(curves),
+                     "key_range": [min(keys), max(keys)] if keys else None,
+                     "spikes": spikes[:10], "spike_count": len(spikes),
+                     "pops": pops[:10], "pop_count": len(pops),
+                     "loop_seam_mismatches": seams[:10] if loop else "n.a."})
+    return {"frame_start": fs, "frame_end": fe, "fps": scene.render.fps / scene.render.fps_base,
+            "duration_s": round((fe - fs + 1) / (scene.render.fps / scene.render.fps_base), 3), "objects": rows}
+
+
+def foot_slide(armature, bones=None, contact_band=0.02, step=1):
+    """World-space foot tracking. Horizontal motion while a foot is in contact is sliding."""
+    scene = bpy.context.scene
+    arm = bpy.data.objects[armature]
+    if bones is None:
+        bones = [b.name for b in arm.pose.bones if any(k in b.name.lower() for k in ("foot", "toe", "heel", "ankle"))]
+    cur = scene.frame_current
+    track = {b: [] for b in bones}
+    try:
+        for f in range(scene.frame_start, scene.frame_end + 1, step):
+            scene.frame_set(f)
+            for b in bones:
+                track[b].append((f, arm.matrix_world @ arm.pose.bones[b].head))
+    finally:
+        scene.frame_set(cur)
+    out = []
+    for b, pts in track.items():
+        if not pts:
+            continue
+        zmin = min(p.z for _, p in pts)
+        worst, total = 0.0, 0.0
+        frames = []
+        for (f0, p0), (f1, p1) in zip(pts, pts[1:]):
+            if p0.z <= zmin + contact_band and p1.z <= zmin + contact_band:
+                d = ((p1 - p0).to_2d()).length
+                total += d
+                if d > 0.005:
+                    frames.append(f1)
+                worst = max(worst, d)
+        out.append({"bone": b, "ground_z": round(zmin, 4), "max_slide_per_frame_m": round(worst, 4),
+                    "total_slide_m": round(total, 4), "sliding_frames": frames[:30]})
+    return out
+
+
+def interpenetration(pairs=None, frames=None, ground_z=0.0, tol=0.002):
+    """BVH overlap for object pairs and ground penetration at sampled frames."""
+    from mathutils.bvhtree import BVHTree
+    scene = bpy.context.scene
+    cur = scene.frame_current
+    if frames is None:
+        n = 8
+        fs, fe = scene.frame_start, scene.frame_end
+        frames = sorted({fs, fe, *[round(fs + (fe - fs) * i / (n - 1)) for i in range(n)]})
+    meshes = [o for o in scene.objects if o.type == 'MESH' and not o.get(TEMP_TAG) and o.visible_get()]
+    out = []
+    try:
+        for f in frames:
+            scene.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            trees = {}
+            row = {"frame": f, "overlaps": [], "below_ground": []}
+            for o in meshes:
+                ev = o.evaluated_get(dg)
+                me = ev.to_mesh()
+                verts = [ev.matrix_world @ v.co for v in me.vertices]
+                low = min((v.z for v in verts), default=ground_z)
+                if low < ground_z - tol:
+                    row["below_ground"].append({"object": o.name, "min_z": round(low, 4)})
+                trees[o.name] = BVHTree.FromPolygons(verts, [p.vertices[:] for p in me.polygons])
+                ev.to_mesh_clear()
+            todo = pairs or [(a.name, b.name) for i, a in enumerate(meshes) for b in meshes[i + 1:]]
+            for a, b in todo:
+                if a in trees and b in trees:
+                    hits = trees[a].overlap(trees[b])
+                    if hits:
+                        row["overlaps"].append({"a": a, "b": b, "face_pairs": len(hits)})
+            out.append(row)
+    finally:
+        scene.frame_set(cur)
+    return out
+
+
+def sample_frames(n=6):
+    scene = bpy.context.scene
+    fs, fe = scene.frame_start, scene.frame_end
+    if fe <= fs:
+        return [fs]
+    return sorted({fs, fe, *[round(fs + (fe - fs) * i / (n - 1)) for i in range(n)]})
+
+
+# --------------------------------------------------------------------------
+# cleanup
+# --------------------------------------------------------------------------
+
+def cleanup():
+    """Remove every object and data-block tagged as review-temporary and restore the viewport."""
+    removed = []
+    for ob in list(bpy.data.objects):
+        if ob.get(TEMP_TAG):
+            removed.append(ob.name)
+            bpy.data.objects.remove(ob, do_unlink=True)
+    for coll in (bpy.data.cameras, bpy.data.lights, bpy.data.meshes, bpy.data.materials):
+        for d in list(coll):
+            if d.get(TEMP_TAG) and d.users == 0:
+                removed.append(d.name)
+                coll.remove(d)
+    vp = viewport_restore()
+    left = [o.name for o in bpy.data.objects if o.get(TEMP_TAG)]
+    return {"removed": removed, "temp_left": left, "viewport_restored": vp["restored"]}
