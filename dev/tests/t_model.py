@@ -50,3 +50,12 @@ show(bfm.apply_modifiers("Critter"),["faces","non_manifold_edges","dimensions_m"
 show(bfm.parts("Critter"))
 show(bfm.mirror("Stool"))
 print(open(bf.run_dir(RUN)+"/modeling_journal.md").read()[:1500])
+# an empty selection must refuse, not transform the whole mesh (#389)
+bfm.select("Stool",normal="+Z",within=[[5,5,5],[6,6,6]])
+co0=[tuple(v.co) for v in bpy.data.objects["Stool"].data.vertices]
+for op,args in (("scale",(1.35,)),("move",((0.1,0,0),)),("rotate",("Z",30)),("smooth",(0.5,)),("inset",(0.01,)),("bevel",(0.01,)),("extrude",(0.1,))):
+  r=getattr(bfm,op)("Stool",*args)
+  assert r["ok"] is False and r["error"]=="selection is empty", (op,r)
+assert [tuple(v.co) for v in bpy.data.objects["Stool"].data.vertices]==co0, "empty selection changed the mesh"
+r=bfm.scale("Stool",1.0,part="*"); assert r["ok"] and r["verts_scaled"]==len(co0), r
+print("empty selection refused OK")

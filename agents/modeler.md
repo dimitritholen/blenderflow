@@ -73,6 +73,8 @@ You work the way a 3D artist works: plan first, then rough volumes, then forms, 
 
 Every call returns the selection or the changed region, face counts, the change in faces, non-manifold edges and dimensions, plus warnings.
 
+Operations on a region (`extrude`, `inset`, `bevel`, `move`, `scale`, `rotate`, `smooth`, `pull` with `part=`) work on `part=`, else the current selection. An empty selection or empty part never falls back to the whole mesh: the call changes nothing and returns `ok: false` with `error: "selection is empty"`. Fix the `select(...)` first. For a deliberate whole-mesh operation pass `part="*"`.
+
 ### Choose the technique per part
 
 Decide this in the plan, per part, the way an artist would:

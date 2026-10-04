@@ -51,6 +51,7 @@ GUIDES = "BF_Guides"
 GUIDE_TAG = "bf_guide"
 TECHNIQUES = ("box", "primitive", "revolve", "tube", "skin", "boolean", "geometry_nodes", "curve", "other")
 VIEW_KEYS = {"front": "FRONT", "side": "LEFT", "top": "TOP"}
+ALL = "*"  # part= value for a deliberate whole-mesh operation
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CTX = {"run_id": None, "phase": None}
 
@@ -217,7 +218,7 @@ def _dims(ob):
 def _report(op, ob, before, extra=None):
     after = _stats(ob)
     mn, mx = _dims(ob)
-    out = {"op": op, "object": ob.name, **after,
+    out = {"ok": True, "op": op, "object": ob.name, **after,
            "delta_verts": after["verts"] - before["verts"],
            "delta_faces": after["faces"] - before["faces"],
            "dimensions_m": _vec(mx - mn), "bbox_m": [_vec(mn), _vec(mx)]}
@@ -245,12 +246,16 @@ def _group_index(ob, part, create=False):
 
 
 def _part_faces(ob, bm, part):
+    if part == ALL:
+        return list(bm.faces)
     gi = _group_index(ob, part)
     dl = _deform(bm)
     return [f for f in bm.faces if all(v[dl].get(gi, 0.0) >= 0.5 for v in f.verts)]
 
 
 def _part_verts(ob, bm, part):
+    if part == ALL:
+        return list(bm.verts)
     gi = _group_index(ob, part)
     dl = _deform(bm)
     return [v for v in bm.verts if v[dl].get(gi, 0.0) >= 0.5]
@@ -301,14 +306,23 @@ def _sel_summary(ob, faces):
             "avg_normal": _vec(n.normalized() if n.length > 1e-9 else n), "area_m2": _r(area, 6)}
 
 
-def _scope_faces(ob, bm, part=None, use_selection=True):
+def _scope_faces(ob, bm, part=None):
+    """Faces an operation works on: the part (``"*"`` is the whole mesh), else the selection.
+
+    An empty selection never widens to the whole mesh: a select() that matched
+    nothing must not turn the next scale into a whole-object transform.
+    """
     if part:
         return _part_faces(ob, bm, part)
-    if use_selection:
-        sel = _selected_faces(bm)
-        if sel:
-            return sel
-    return list(bm.faces)
+    return _selected_faces(bm)
+
+
+def _refuse(op, ob, bm, part):
+    """Report for an operation whose scope resolved to nothing; the mesh is left unchanged."""
+    bm.free()
+    hint = (f"part '{part}' has no faces" if part else
+            "nothing selected: call select(...) first, pass part=, or part=\"*\" for the whole mesh")
+    return {"ok": False, "op": op, "object": ob.name, "error": "selection is empty", "hint": hint}
 
 
 # --------------------------------------------------------------------------
@@ -510,6 +524,8 @@ def assign_part(name, part, exclusive=True, why=None):
     exclusive=True, vertices used only by the selected faces leave their other
     parts. Vertices on the border stay in both parts (they are the joint).
     """
+    if part == ALL:
+        raise ValueError(f"'{ALL}' is reserved for the whole mesh: pick a real part name")
     ob = _obj(name)
     bm = _bm(ob)
     faces = _selected_faces(bm)
@@ -591,9 +607,8 @@ def extrude(name, distance, direction=None, part=None, why=None):
     before = _stats(ob)
     bm = _bm(ob)
     faces = _scope_faces(ob, bm, part)
-    if len(faces) == len(bm.faces) and not part:
-        bm.free()
-        raise ValueError("nothing selected: select faces (or pass part=) before extruding")
+    if not faces:
+        return _refuse("extrude", ob, bm, part)
     if direction is None:
         n = Vector((0, 0, 0))
         for f in faces:
@@ -621,6 +636,8 @@ def inset(name, thickness, depth=0.0, individual=False, part=None, why=None):
     before = _stats(ob)
     bm = _bm(ob)
     faces = _scope_faces(ob, bm, part)
+    if not faces:
+        return _refuse("inset", ob, bm, part)
     if individual:
         bmesh.ops.inset_individual(bm, faces=faces, thickness=thickness, depth=depth, use_even_offset=True)
     else:
@@ -635,13 +652,15 @@ def inset(name, thickness, depth=0.0, individual=False, part=None, why=None):
 def bevel(name, width, segments=2, angle=30.0, part=None, boundary_only=False, why=None):
     """Bevel edges whose faces meet at more than ``angle`` degrees.
 
-    Scope: part, else the selection, else the whole object. boundary_only bevels
+    Scope: part (``"*"`` = whole object), else the selection. boundary_only bevels
     only the outline of the selection (e.g. the rim of an inset panel).
     """
     ob = _obj(name)
     before = _stats(ob)
     bm = _bm(ob)
     faces = set(_scope_faces(ob, bm, part))
+    if not faces:
+        return _refuse("bevel", ob, bm, part)
     edges = set()
     for f in faces:
         for e in f.edges:
@@ -655,7 +674,8 @@ def bevel(name, width, segments=2, angle=30.0, part=None, boundary_only=False, w
                 edges.add(e)
     if not edges:
         bm.free()
-        out = {"op": "bevel", "object": ob.name, "edges": 0, "warnings": ["no edges matched: lower angle or check scope"]}
+        out = {"ok": False, "op": "bevel", "object": ob.name, "edges": 0,
+               "warnings": ["no edges matched: lower angle or check scope"]}
         return out
     bmesh.ops.bevel(bm, geom=list(edges), offset=width, offset_type='OFFSET', segments=segments, profile=0.5,
                     affect='EDGES', clamp_overlap=True)
@@ -688,12 +708,10 @@ def loop_cut(name, axis="Z", at=0.0, part=None, why=None):
 
 
 def _scope_verts(ob, bm, part):
+    """Vertices of the part (``"*"`` is the whole mesh), else of the selection; never widens."""
     if part:
         return _part_verts(ob, bm, part)
-    sel = _selected_faces(bm)
-    if sel:
-        return list({v for f in sel for v in f.verts})
-    return list(bm.verts)
+    return list({v for f in _selected_faces(bm) for v in f.verts})
 
 
 def move(name, offset, part=None, why=None):
@@ -702,6 +720,8 @@ def move(name, offset, part=None, why=None):
     before = _stats(ob)
     bm = _bm(ob)
     vs = _scope_verts(ob, bm, part)
+    if not vs:
+        return _refuse("move", ob, bm, part)
     d = ob.matrix_world.to_3x3().inverted_safe() @ Vector(offset)
     bmesh.ops.translate(bm, vec=d, verts=vs)
     _commit(ob, bm)
@@ -715,6 +735,8 @@ def scale(name, factor, pivot=None, part=None, why=None):
     before = _stats(ob)
     bm = _bm(ob)
     vs = _scope_verts(ob, bm, part)
+    if not vs:
+        return _refuse("scale", ob, bm, part)
     f3 = (factor,) * 3 if isinstance(factor, (int, float)) else tuple(factor)
     mw = ob.matrix_world
     if pivot is None:
@@ -739,6 +761,8 @@ def rotate(name, axis="Z", degrees=0.0, pivot=None, part=None, why=None):
     before = _stats(ob)
     bm = _bm(ob)
     vs = _scope_verts(ob, bm, part)
+    if not vs:
+        return _refuse("rotate", ob, bm, part)
     mw = ob.matrix_world
     if pivot is None:
         pts = [mw @ v.co for v in vs]
@@ -764,6 +788,8 @@ def pull(name, center, offset, radius, falloff="SMOOTH", part=None, why=None):
     before = _stats(ob)
     bm = _bm(ob)
     vs = _part_verts(ob, bm, part) if part else list(bm.verts)
+    if not vs:
+        return _refuse("pull", ob, bm, part)
     mw = ob.matrix_world
     inv3 = mw.to_3x3().inverted_safe()
     c = Vector(center)
@@ -786,11 +812,13 @@ def pull(name, center, offset, radius, falloff="SMOOTH", part=None, why=None):
 
 
 def smooth(name, factor=0.5, iterations=2, part=None, why=None):
-    """Relax vertices (soften lumpy organic forms). Scope: part, selection or whole mesh."""
+    """Relax vertices (soften lumpy organic forms). Scope: part (``"*"`` = whole mesh), else the selection."""
     ob = _obj(name)
     before = _stats(ob)
     bm = _bm(ob)
     vs = _scope_verts(ob, bm, part)
+    if not vs:
+        return _refuse("smooth", ob, bm, part)
     has_mirror = any(m.type == 'MIRROR' and m.use_clip for m in ob.modifiers)
     for _ in range(iterations):
         bmesh.ops.smooth_vert(bm, verts=vs, factor=factor, use_axis_x=True, use_axis_y=True, use_axis_z=True,
