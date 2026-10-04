@@ -172,8 +172,7 @@ On the first run that involves modeling, the orchestrator asks once whether to u
   "model_preferences": {
     "reference_front": ["google/gemini-3-pro-image", "openai/gpt-image-2", "..."],
     "reference_side":  ["google/gemini-3-pro-image", "bytedance-seed/seedream-5-0-pro", "..."]
-  },
-  "fallback": "cheapest"
+  }
 }
 ```
 

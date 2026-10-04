@@ -17,7 +17,7 @@ Commands
   login --wait [--timeout S]  open the browser, wait for the callback, store the key
   logout                      delete the stored key
   models --task T             rank image models for a task (capabilities, then preference list)
-  generate --run-dir D --task T --plan P --out PATH [--ref IMG] [--extra TEXT] [--prompt-file F] [--seed N]
+  generate --run-dir D --task T --plan P --out PATH [--ref IMG] [--extra TEXT] [--seed N]
   usage --run-dir D           images generated in this run and the remaining budget
 
 Tasks: reference_front (text to image), reference_side (needs a reference image
@@ -95,7 +95,6 @@ DEFAULT_CONFIG = {
             "bytedance-seed/seedream-5-0-pro",
         ],
     },
-    "fallback": "cheapest",
 }
 
 TASKS = {
@@ -627,28 +626,16 @@ def cmd_generate(args):
         plan = _read_json(args.plan, None) if args.plan else None
         if not plan or "dimensions_m" not in plan:
             fail(f"cannot read a plan with dimensions_m from {args.plan}")
-    if args.prompt_file:
-        with open(args.prompt_file, encoding="utf-8") as fh:
-            prompt = fh.read().strip()
-    elif redraw:
+    if redraw:
         prompt = build_redraw_prompt(task, args.subject, args.aspect, args.extra)
     else:
         prompt = build_prompt(task, plan, args.extra)
 
     models = fetch_models()
-    if args.model:
-        m = next((x for x in models if x["id"] == args.model), None)
-        if m is None:
-            fail(f"model {args.model} is not listed by OpenRouter")
-        ok, why = capable(m, task)
-        if not ok:
-            fail(f"model {args.model} cannot do {task}: {why}")
-        chosen = m
-    else:
-        ranked, skipped = rank(task, models, cfg)
-        if not ranked:
-            fail(f"no image model on OpenRouter can do {task}", skipped=skipped)
-        chosen = next(x for x in models if x["id"] == ranked[0]["id"])
+    ranked, skipped = rank(task, models, cfg)
+    if not ranked:
+        fail(f"no image model on OpenRouter can do {task}", skipped=skipped)
+    chosen = next(x for x in models if x["id"] == ranked[0]["id"])
 
     if redraw:
         ar = pick_aspect(chosen, args.aspect or (1.4 if task == "redraw_side" else 0.6))
@@ -744,8 +731,6 @@ def main(argv=None):
     s.add_argument("--out", required=True, help="output path; the extension follows the returned format")
     s.add_argument("--ref", action="append", help="reference image (repeatable)")
     s.add_argument("--extra", help="extra prompt text, e.g. a correction after a failed consistency check")
-    s.add_argument("--prompt-file", help="use this prompt instead of the built-in template")
-    s.add_argument("--model", help="force a model id (skips the ranking)")
     s.add_argument("--seed", type=int)
     s.add_argument("--timeout", type=float, default=240)
     s.set_defaults(fn=cmd_generate)

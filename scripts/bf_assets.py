@@ -520,7 +520,7 @@ PRESETS = {
 }
 
 
-def export_asset(run_id, names, armature=None, engine="generic", fmt=None, filename=None, animations=True):
+def export_asset(run_id, names, armature=None, engine="generic", fmt=None, animations=True):
     """Export meshes (and their armature and actions) for a game engine, then verify by re-importing.
 
     engine: unity | unreal | godot | generic. FBX exports deform bones only and
@@ -535,7 +535,7 @@ def export_asset(run_id, names, armature=None, engine="generic", fmt=None, filen
     objs = [_mesh(n) for n in names]
     if armature:
         objs.append(bpy.data.objects[armature])
-    base = filename or (objs[0].name if objs else "asset")
+    base = objs[0].name if objs else "asset"
     path = os.path.join(_bf().run_dir(run_id, "export"), f"{base}.{ 'fbx' if fmt == 'fbx' else 'glb'}")
     sel_before = [o for o in bpy.context.view_layer.objects if o.select_get()]
     active_before = bpy.context.view_layer.objects.active
