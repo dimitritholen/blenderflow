@@ -99,6 +99,9 @@ def rollback(snapshot_path):
 # --------------------------------------------------------------------------
 
 def fingerprint():
+    # A pending depsgraph update (e.g. right after a location change) leaves matrix_world stale,
+    # which would make two fingerprints of an unchanged scene differ.
+    bpy.context.view_layer.update()
     h = hashlib.sha1()
     scene = bpy.context.scene
     rows = []
@@ -197,6 +200,44 @@ VIEWS = {
 }
 
 
+def _camera_info(view, center, radius, is_ortho, res, dist, lens=50.0):
+    """What the image shows, in words a model can use: direction, projection and scale."""
+    rot = VIEWS[view.upper()]
+    look = rot.to_matrix() @ Vector((0, 0, -1))
+    d = -look  # from the target towards the camera
+    info = {"view": view.lower(), "projection": "ortho" if is_ortho else "perspective",
+            "azimuth_deg": round(math.degrees(math.atan2(d.x, -d.y)), 1) + 0.0,
+            "elevation_deg": round(math.degrees(math.asin(max(-1.0, min(1.0, d.z)))), 1) + 0.0,
+            "looking": "towards " + ", ".join(f"{'+' if v > 0 else '-'}{a}" for a, v in zip("XYZ", look) if abs(v) > 0.3),
+            "image_right": _axis_name(rot.to_matrix() @ Vector((1, 0, 0))),
+            "image_up": _axis_name(rot.to_matrix() @ Vector((0, 1, 0))),
+            "center_m": [round(c, 4) for c in center]}
+    if is_ortho:
+        info["m_per_px"] = round(radius * 2.3 / res, 6)
+        info["frame_width_m"] = round(radius * 2.3, 4)
+    else:
+        info["lens_mm"] = lens
+        info["distance_m"] = round(dist, 4)
+    return info
+
+
+def _axis_name(v):
+    i = max(range(3), key=lambda k: abs(v[k]))
+    return ("+" if v[i] > 0 else "-") + "XYZ"[i]
+
+
+def caption(panels):
+    """One line per sheet panel: label, direction, projection and scale (pass it with the sheet)."""
+    out = []
+    for p in panels:
+        c = p.get("camera") or {}
+        bit = f"{p['label']}: {c.get('projection', '?')} {c.get('view', '')}, az {c.get('azimuth_deg')}°, el {c.get('elevation_deg')}°, right={c.get('image_right')}, up={c.get('image_up')}"
+        if "m_per_px" in c:
+            bit += f", {c['m_per_px'] * 1000:.2f} mm/px"
+        out.append(bit)
+    return "; ".join(out)
+
+
 def _mark_temp(ob):
     ob[TEMP_TAG] = True
     if ob.data is not None:
@@ -208,9 +249,9 @@ def _mark_temp(ob):
 # renders (deterministic evidence, no UI dependency)
 # --------------------------------------------------------------------------
 
-def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16,
+def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16,
                 frame=None, ortho=None, add_light_if_dark=True, center=None, radius=None,
-                silhouette=False, hide_collections=()):
+                silhouette=False, hide_collections=(), time_limit=20, cache=True):
     """Render the targets from a temporary camera and save a PNG.
 
     engine: None keeps the scene engine; "BLENDER_WORKBENCH" gives fast solid
@@ -218,8 +259,21 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
     center / radius: frame a point instead of the objects' bounds (close-ups).
     silhouette: flat black shape on white (Workbench), for reading the outline.
     hide_collections: collections hidden from this render (e.g. a "Set").
+    time_limit: seconds per Cycles render (denoising on), so one review render stays short.
+    cache: reuse an earlier render when the scene state and every parameter are identical
+    (the result says "cached": true). Pass cache=False to force a fresh render.
     Every touched setting is restored and the temporary camera/light removed.
     """
+    key = None
+    if cache:
+        params = [view.upper(), engine, res, samples, frame, ortho, add_light_if_dark,
+                  list(center) if center is not None else None, radius, silhouette, sorted(hide_collections),
+                  time_limit, sorted(names) if names else None]
+        key = hashlib.sha1((_state_hash() + json.dumps(params, default=str)).encode()).hexdigest()
+        hit = _cache_get(path, key)
+        if hit:
+            return {"path": _p(path), "view": view, "engine": engine or bpy.context.scene.render.engine,
+                    "seconds": 0.0, "cached": True, "temp_light_added": None, "camera": _cache_meta(path, key)}
     scene = bpy.context.scene
     r = scene.render
     saved = {
@@ -228,6 +282,8 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
         "frame": scene.frame_current, "film": r.film_transparent,
         "eevee": scene.eevee.taa_render_samples,
         "cycles": scene.cycles.samples if hasattr(scene, "cycles") else None,
+        "cycles_tl": scene.cycles.time_limit if hasattr(scene, "cycles") else None,
+        "cycles_dn": scene.cycles.use_denoising if hasattr(scene, "cycles") else None,
         "wb_light": scene.display.shading.light, "wb_color": scene.display.shading.color_type,
         "wb_single": tuple(scene.display.shading.single_color),
         "wb_outline": scene.display.shading.show_object_outline, "world": scene.world,
@@ -264,6 +320,7 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
         cam_data.clip_start = min(0.01, radius / 100)
         cam.matrix_world = Matrix.Translation(center - look * dist) @ rot.to_matrix().to_4x4()
         scene.camera = cam
+        cam_info = _camera_info(view, center, radius, is_ortho, res, dist, cam_data.lens)
 
         if silhouette:
             engine = 'BLENDER_WORKBENCH'
@@ -309,11 +366,16 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
         scene.eevee.taa_render_samples = samples
         if hasattr(scene, "cycles"):
             scene.cycles.samples = samples
+            scene.cycles.use_denoising = True
+            if time_limit:
+                scene.cycles.time_limit = time_limit
         r.filepath = path
         t = time.time()
         bpy.ops.render.render(write_still=True)
+        if key:
+            _cache_put(path, key, cam_info)
         return {"path": _p(path), "view": view, "engine": r.engine, "seconds": round(time.time() - t, 2),
-                "temp_light_added": len(temps) > 1}
+                "cached": False, "temp_light_added": len(temps) > 1, "camera": cam_info}
     finally:
         scene.camera = saved["camera"]
         r.engine = saved["engine"]
@@ -322,6 +384,8 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
         scene.eevee.taa_render_samples = saved["eevee"]
         if saved["cycles"] is not None:
             scene.cycles.samples = saved["cycles"]
+            scene.cycles.time_limit = saved["cycles_tl"]
+            scene.cycles.use_denoising = saved["cycles_dn"]
         scene.display.shading.light, scene.display.shading.color_type = saved["wb_light"], saved["wb_color"]
         scene.display.shading.single_color = saved["wb_single"]
         scene.display.shading.show_object_outline = saved["wb_outline"]
@@ -344,37 +408,587 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
                 bpy.data.lights.remove(data)
 
 
-def presentation_set(run_id, prefix, names, engine=None, closeups=None, hide_collections=(), res=900, samples=64):
-    """The standard images every review hands to the critic.
+def presentation_set(run_id, prefix, names, engine=None, closeups=None, hide_collections=(), res=512, samples=16,
+                     time_limit=20):
+    """The standard images every review hands to the critic, plus contact sheets.
 
     beauty (3/4 front, target engine), front, side, back 3/4, plus black-on-white
     silhouettes from the front, side and 3/4. closeups: {"label": [x, y, z, radius]}
     for regions that carry the subject's identity (face, hands, paws...).
+    Read the sheets, not the single images: one sheet costs a fraction of the tokens.
+    sheets: views (beauty, front / side, back34), silhouettes, closeups.
     """
     out = {}
     d = run_dir(run_id, "review")
     shots = [("beauty", "PERSP", engine, False), ("front", "FRONT", engine, False),
              ("side", "LEFT", engine, False), ("back34", "PERSP_BACK", engine, False),
              ("sil_front", "FRONT", None, True), ("sil_side", "LEFT", None, True), ("sil_34", "PERSP", None, True)]
+    cams = {}
     for label, view, eng, sil in shots:
         path = os.path.join(d, f"{prefix}_present_{label}.png")
-        out[label] = render_view(path, names, view, engine=eng, res=res, samples=samples, ortho=False,
-                                 silhouette=sil, hide_collections=hide_collections)["path"]
+        rv = render_view(path, names, view, engine=eng, res=res, samples=samples, ortho=False,
+                         silhouette=sil, hide_collections=hide_collections, time_limit=time_limit)
+        out[label], cams[label] = rv["path"], rv.get("camera")
     for label, (x, y, z, rad) in (closeups or {}).items():
         path = os.path.join(d, f"{prefix}_present_close_{label}.png")
-        out[f"close_{label}"] = render_view(path, names, "PERSP", engine=engine, res=res, samples=samples,
-                                            center=(x, y, z), radius=rad, ortho=False,
-                                            hide_collections=hide_collections)["path"]
+        rv = render_view(path, names, "PERSP", engine=engine, res=res, samples=samples,
+                         center=(x, y, z), radius=rad, ortho=False,
+                         hide_collections=hide_collections, time_limit=time_limit)
+        out[f"close_{label}"], cams[f"close_{label}"] = rv["path"], rv.get("camera")
+    sheets = {
+        "views": contact_sheet([out["beauty"], out["front"], out["side"], out["back34"]],
+                               os.path.join(d, f"{prefix}_sheet_views.png"), cols=2)["path"],
+        "silhouettes": contact_sheet([out["sil_front"], out["sil_side"], out["sil_34"]],
+                                     os.path.join(d, f"{prefix}_sheet_silhouettes.png"), cols=3)["path"],
+    }
+    close = [v for k, v in out.items() if k.startswith("close_")]
+    if close:
+        sheets["closeups"] = contact_sheet(close, os.path.join(d, f"{prefix}_sheet_closeups.png"),
+                                           cols=min(3, len(close)))["path"]
+    out["sheets"] = sheets
+    out["sheet_layout"] = {"views": "beauty | front / side | back 3/4", "silhouettes": "front | side | 3/4",
+                           "closeups": " | ".join(k[6:] for k in out if k.startswith("close_"))}
+    groups = {"views": ["beauty", "front", "side", "back34"], "silhouettes": ["sil_front", "sil_side", "sil_34"],
+              "closeups": [k for k in cams if k.startswith("close_")]}
+    out["captions"] = {g: caption([{"label": k, "camera": cams.get(k)} for k in ks])
+                       for g, ks in groups.items() if g in sheets}
     return out
 
 
 def render_views(run_id, prefix, names=None, views=("FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM", "PERSP"),
-                 engine="BLENDER_WORKBENCH", res=700, samples=16, frame=None):
+                 engine="BLENDER_WORKBENCH", res=384, samples=16, frame=None):
+    """Render each view and stitch them into one contact sheet (read the sheet, not the singles)."""
     out = []
     for v in views:
         path = os.path.join(run_dir(run_id, "review"), f"{prefix}_{v.lower()}.png")
         out.append(render_view(path, names, v, engine=engine, res=res, samples=samples, frame=frame))
+    sheet = contact_sheet([o["path"] for o in out], os.path.join(run_dir(run_id, "review"), f"{prefix}_sheet.png"),
+                          cols=4)
+    return {"renders": [o["path"] for o in out], "sheet": sheet["path"],
+            "sheet_layout": " | ".join(v.lower() for v in views) + " (4 per row)",
+            "caption": caption([{"label": v.lower(), "camera": o.get("camera")} for v, o in zip(views, out)])}
+
+
+def silhouette_sheet(run_id, label, names, res=384):
+    """Front and side (orthographic) and 3/4 silhouettes, black on white, in one image."""
+    d = run_dir(run_id, "review")
+    paths, panels = [], []
+    for v, lab in (("FRONT", "front"), ("LEFT", "side"), ("PERSP", "3/4")):
+        path = os.path.join(d, f"{label}_sil_{v.lower()}.png")
+        rv = render_view(path, names, v, silhouette=True, res=res)
+        paths.append(rv["path"])
+        panels.append({"label": lab, "camera": rv.get("camera")})
+    return {"path": contact_sheet(paths, os.path.join(d, f"{label}_silhouettes.png"), cols=3)["path"],
+            "layout": "front | side | 3/4", "caption": caption(panels)}
+
+
+# --------------------------------------------------------------------------
+# locomotion: gait tables, footfall charts, frame sequences
+# --------------------------------------------------------------------------
+
+# Footfall timing per gait, as fractions of one stride, measured from the touchdown of
+# the first foot listed. duty = share of the stride a foot is on the ground. Values are
+# typical starting points from locomotion studies of horses, dogs, deer and humans, not
+# exact for any one animal: smaller animals use higher stride rates, faster gaits lower
+# duty factors. Lead "right" means the right fore lands last (leading leg) in canter/gallop.
+GAITS = {
+    "walk_quadruped": {"feet": {"LH": 0.0, "LF": 0.25, "RH": 0.5, "RF": 0.75}, "duty": (0.6, 0.75),
+                       "stride_hz": (0.7, 1.2), "suspension": False,
+                       "notes": "lateral sequence walk: always 2-3 feet down; head nods with each fore step"},
+    "trot": {"feet": {"LH": 0.0, "RF": 0.0, "RH": 0.5, "LF": 0.5}, "duty": (0.35, 0.5),
+             "stride_hz": (1.2, 1.8), "suspension": "short, between diagonal pairs",
+             "notes": "diagonal pairs land together; little head motion; level back"},
+    "canter": {"feet": {"LH": 0.0, "RH": 0.3, "LF": 0.3, "RF": 0.55}, "duty": (0.35, 0.45),
+               "stride_hz": (1.4, 2.0), "suspension": "after the leading fore (RF) lifts",
+               "notes": "three beats; rocking-horse body pitch; head drops as the leading fore lands"},
+    "gallop_transverse": {"feet": {"LH": 0.0, "RH": 0.12, "LF": 0.42, "RF": 0.55}, "duty": (0.22, 0.35),
+                          "stride_hz": (1.8, 2.8), "suspension": "gathered: after the leading fore lifts, legs under the body",
+                          "notes": "horses and deer: four beats; hind pair then fore pair, same side leads in both; "
+                                   "spine flexes as the hinds reach under the body, extends while the fores carry; "
+                                   "neck and head lower as the fores land and rise into the suspension"},
+    "gallop_rotary": {"feet": {"LH": 0.0, "RH": 0.1, "RF": 0.45, "LF": 0.55}, "duty": (0.18, 0.3),
+                      "stride_hz": (2.0, 3.5), "suspension": "two: gathered and extended",
+                      "notes": "dogs and cats at speed: the fore sequence runs round the body; strong spine flex/extension"},
+    "walk_biped": {"feet": {"L": 0.0, "R": 0.5}, "duty": (0.58, 0.65), "stride_hz": (0.8, 1.0),
+                   "suspension": False, "notes": "double support at each heel strike; arms swing opposite to legs"},
+    "run_biped": {"feet": {"L": 0.0, "R": 0.5}, "duty": (0.25, 0.4), "stride_hz": (1.3, 1.6),
+                  "suspension": "flight phase after each toe-off",
+                  "notes": "forward lean; knee bends on landing; arms swing opposite to legs"},
+}
+
+
+def gait_spec(gait, fps=24, stride_hz=None, lead="right", start_frame=1):
+    """Contact windows per foot for one loop of a gait, in frames.
+
+    stride_hz: default the middle of the gait's typical range. lead "left" mirrors
+    the footfall (L and R swap). Returns frames_per_stride and, per foot, the
+    touchdown frame, lift-off frame and duty factor to key against.
+    """
+    g = GAITS[gait]
+    hz = stride_hz or sum(g["stride_hz"]) / 2
+    n = max(4, round(fps / hz))
+    duty = sum(g["duty"]) / 2
+    feet = dict(g["feet"])
+    if lead == "left":
+        feet = {(k.replace("L", "#").replace("R", "L").replace("#", "R")): v for k, v in feet.items()}
+    out = {}
+    for f, ph in feet.items():
+        down = start_frame + round(ph * n) % n
+        up = start_frame + (round(ph * n) + round(duty * n)) % n
+        out[f] = {"touchdown": down, "liftoff": up, "phase": ph, "duty": round(duty, 3)}
+    return {"gait": gait, "fps": fps, "stride_hz": round(fps / n, 3), "frames_per_stride": n,
+            "frame_range": [start_frame, start_frame + n - 1], "loop": f"frame {start_frame + n} = frame {start_frame}",
+            "feet": out, "duty_range": g["duty"], "suspension": g["suspension"], "notes": g["notes"]}
+
+
+def _foot_track(arm, bones, frames):
+    scene = bpy.context.scene
+    track = {k: [] for k in bones}
+    for f in frames:
+        scene.frame_set(f)
+        mw = arm.matrix_world
+        for k, b in bones.items():
+            pb = arm.pose.bones[b]
+            track[k].append(mw @ pb.tail)
+    return track
+
+
+def footfall_chart(run_id, armature, feet, label="footfall", frames=None, gait=None, fps=None, lead="right",
+                   contact_height=None):
+    """Measure when each foot is on the ground over the cycle and draw it as a chart.
+
+    feet: {"LF": "<bone>", "RF": ..., "LH": ..., "RH": ...} (or "L"/"R" for bipeds); the bone tail
+    is the contact point (hoof tip, toe). A foot is down when its contact point is within
+    contact_height of its lowest point in the cycle (default 3% of its vertical range, at least 1 cm).
+    With gait, compares touchdown phases and duty factors with gait_spec. The chart has one row
+    per foot in the order given: dark = measured contact, orange bars above and below = planned window.
+    """
+    import numpy as np
+    scene = bpy.context.scene
+    arm = bpy.data.objects[armature]
+    frames = list(frames or range(scene.frame_start, scene.frame_end + 1))
+    saved = scene.frame_current
+    try:
+        track = _foot_track(arm, feet, frames)
+    finally:
+        scene.frame_set(saved)
+    n = len(frames)
+    contact = {}
+    for k, pts in track.items():
+        zs = [p.z for p in pts]
+        lo, hi = min(zs), max(zs)
+        h = contact_height if contact_height is not None else max(0.01, 0.03 * (hi - lo))
+        contact[k] = [z <= lo + h for z in zs]
+    ref = list(feet)[0]
+
+    def touchdowns(c):
+        return [i for i in range(n) if c[i] and not c[i - 1]]
+
+    measured = {}
+    t0 = touchdowns(contact[ref])
+    for k, c in contact.items():
+        td = touchdowns(c)
+        duty = sum(c) / n
+        phase = None
+        if td and t0:
+            phase = round(((td[0] - t0[0]) % n) / n, 3)
+        measured[k] = {"duty": round(duty, 3), "phase": phase, "touchdown_frames": [frames[i] for i in td]}
+    suspension = [frames[i] for i in range(n) if not any(contact[k][i] for k in contact)]
+    result = {"frames": [frames[0], frames[-1]], "measured": measured, "suspension_frames": suspension,
+              "rows": list(feet)}
+    plan = None
+    if gait:
+        plan = gait_spec(gait, fps=fps or scene.render.fps, lead=lead, start_frame=frames[0])
+        g = GAITS[gait]
+        cmp_ = {}
+        base = plan["feet"][ref]["phase"] if ref in plan["feet"] else 0.0
+        for k, m in measured.items():
+            if k not in plan["feet"]:
+                continue
+            want = (plan["feet"][k]["phase"] - base) % 1.0
+            err = None if m["phase"] is None else round(min(abs(m["phase"] - want), 1 - abs(m["phase"] - want)), 3)
+            cmp_[k] = {"phase_planned": round(want, 3), "phase_measured": m["phase"], "phase_error": err,
+                       "duty_measured": m["duty"], "duty_range": g["duty"],
+                       "duty_ok": g["duty"][0] - 0.05 <= m["duty"] <= g["duty"][1] + 0.05}
+        result["vs_gait"] = cmp_
+        result["gait"] = gait
+        result["suspension_expected"] = bool(g["suspension"])
+        issues = []
+        for k, c in cmp_.items():
+            if c["phase_error"] is None:
+                issues.append(f"{k}: never lifts or never lands")
+            elif c["phase_error"] > 0.1:
+                issues.append(f"{k}: lands {c['phase_error']:.2f} of a stride off the {gait} footfall")
+            if not c["duty_ok"]:
+                issues.append(f"{k}: on the ground {c['duty_measured']:.0%} of the stride (expected "
+                              f"{g['duty'][0]:.0%} to {g['duty'][1]:.0%})")
+        if g["suspension"] and not suspension:
+            issues.append("no suspension phase (no frame with all feet off the ground)")
+        result["issues"] = issues
+    # chart
+    cw = max(6, min(24, 720 // n))
+    rh, gap = 22, 6
+    H = len(feet) * (rh + gap) + gap
+    W = n * cw + 2 * gap
+    img = np.ones((H, W, 4), dtype=np.float32)
+    for r, k in enumerate(feet):
+        y1 = H - gap - r * (rh + gap)
+        y0 = y1 - rh
+        img[y0:y1, gap:W - gap, :3] = 0.93
+        for i in range(n):
+            if contact[k][i]:
+                img[y0 + 3:y1 - 3, gap + i * cw:gap + (i + 1) * cw - 1, :3] = 0.15
+        if plan and k in plan["feet"]:
+            nn = plan["frames_per_stride"]
+            td = plan["feet"][k]["touchdown"] - frames[0]
+            ln = round(plan["feet"][k]["duty"] * nn)
+            for j in range(ln):
+                i = (td + j) % nn
+                for rep in range(0, n, nn):
+                    ii = i + rep
+                    if ii < n:
+                        img[y1 - 2:y1, gap + ii * cw:gap + (ii + 1) * cw, :3] = (0.95, 0.55, 0.1)
+                        img[y0:y0 + 2, gap + ii * cw:gap + (ii + 1) * cw, :3] = (0.95, 0.55, 0.1)
+    for i in range(0, n, max(1, n // 12)):
+        img[:, gap + i * cw, :3] = np.minimum(img[:, gap + i * cw, :3], 0.75)
+    path = os.path.join(run_dir(run_id, "review"), f"{label}.png")
+    pimg = bpy.data.images.new("bf_chart_tmp", W, H, alpha=True)
+    try:
+        pimg.pixels.foreach_set(img.ravel())
+        pimg.filepath_raw = path
+        pimg.file_format = 'PNG'
+        pimg.save()
+    finally:
+        bpy.data.images.remove(pimg)
+    result["chart"] = _p(path)
+    result["chart_layout"] = (f"rows top to bottom: {', '.join(feet)}; columns: frames {frames[0]}-{frames[-1]} left to "
+                              "right (grey tick every ~1/12); dark = foot down, orange bars = planned contact window")
+    return result
+
+
+def frame_sheet(run_id, label, names, frames=None, every=1, view="LEFT", res=256, cols=8, max_frames=32):
+    """Every frame (or every Nth) of a cycle in one sheet, from one fixed camera (Workbench).
+
+    Reads like a flip book, left to right and top to bottom, so the critic can judge the motion
+    and not just a pose. The camera frames the union of the subject over all the frames.
+    """
+    scene = bpy.context.scene
+    frames = list(frames or range(scene.frame_start, scene.frame_end + 1, every))[:max_frames]
+    saved = scene.frame_current
+    lo = hi = None
+    try:
+        for f in frames:
+            scene.frame_set(f)
+            _, _, mn, mx = _world_bbox(_objects(names))
+            lo = mn.copy() if lo is None else Vector((min(lo.x, mn.x), min(lo.y, mn.y), min(lo.z, mn.z)))
+            hi = mx.copy() if hi is None else Vector((max(hi.x, mx.x), max(hi.y, mx.y), max(hi.z, mx.z)))
+    finally:
+        scene.frame_set(saved)
+    center, radius = (lo + hi) / 2, max((hi - lo).length / 2, 1e-3)
+    d = run_dir(run_id, "review")
+    paths, cam = [], None
+    for f in frames:
+        path = os.path.join(d, f"{label}_f{f:04d}.png")
+        rv = render_view(path, names, view, engine="BLENDER_WORKBENCH", res=res, samples=4, frame=f,
+                         center=tuple(center), radius=radius)
+        paths.append(rv["path"])
+        cam = cam or rv.get("camera")
+    sheet = contact_sheet(paths, os.path.join(d, f"{label}.png"), cols=cols)
+    return {"path": sheet["path"], "frames": frames,
+            "layout": f"frames {frames[0]} to {frames[-1]}, {cols} per row, left to right then top to bottom",
+            "caption": caption([{"label": "every panel", "camera": cam}])}
+
+
+# --------------------------------------------------------------------------
+# connectivity: floating and disconnected parts
+# --------------------------------------------------------------------------
+
+def _islands(objs):
+    """Connected pieces of the evaluated meshes, in world space, labelled by their main vertex group."""
+    out = []
+    dg = bpy.context.evaluated_depsgraph_get()
+    for ob in objs:
+        if ob.type != 'MESH':
+            continue
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        try:
+            bm = bmesh.new()
+            bm.from_mesh(me)
+        finally:
+            ev.to_mesh_clear()
+        bm.transform(ev.matrix_world)
+        bm.faces.ensure_lookup_table()
+        dl = bm.verts.layers.deform.active
+        names = {g.index: g.name for g in ob.vertex_groups}
+        seen = set()
+        for f0 in bm.faces:
+            if f0.index in seen:
+                continue
+            stack, faces = [f0], []
+            seen.add(f0.index)
+            while stack:
+                f = stack.pop()
+                faces.append(f)
+                for e in f.edges:
+                    for g in e.link_faces:
+                        if g.index not in seen:
+                            seen.add(g.index)
+                            stack.append(g)
+            vmap, co, polys = {}, [], []
+            votes = {}
+            for f in faces:
+                poly = []
+                for v in f.verts:
+                    if v.index not in vmap:
+                        vmap[v.index] = len(co)
+                        co.append(v.co.copy())
+                        if dl is not None:
+                            for gi, w in v[dl].items():
+                                if w >= 0.5 and gi in names:
+                                    votes[names[gi]] = votes.get(names[gi], 0) + 1
+                    poly.append(vmap[v.index])
+                polys.append(poly)
+            mn = Vector((min(c.x for c in co), min(c.y for c in co), min(c.z for c in co)))
+            mx = Vector((max(c.x for c in co), max(c.y for c in co), max(c.z for c in co)))
+            label = max(votes, key=votes.get) if votes else ob.name
+            out.append({"object": ob.name, "part": label, "co": co, "polys": polys, "min": mn, "max": mx})
+        bm.free()
     return out
+
+
+def connectivity_report(names=None, gap_tol=0.002, ground_z=0.0, allow_floating=()):
+    """Find pieces that float: not touching, not intersecting and not inside the main body.
+
+    Pieces count as connected when they share or intersect geometry, come within gap_tol metres,
+    or one sits inside the other (eyes in sockets). The main body is the group that holds the
+    lowest piece. Every other group is reported with its gap to the main body and its part names.
+    allow_floating: part or object names that may float on purpose (a halo, a hovering prop).
+    """
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+    objs = _objects(names)
+    isl = _islands(objs)
+    if not isl:
+        return {"pieces": 0}
+    if len(isl) > 300:
+        return {"pieces": len(isl), "skipped": "more than 300 pieces (scattered or instanced geometry): judge visually"}
+    for i in isl:
+        i["bvh"] = BVHTree.FromPolygons(i["co"], i["polys"], epsilon=0.0)
+        kd = KDTree(len(i["co"]))
+        for k, c in enumerate(i["co"]):
+            kd.insert(c, k)
+        kd.balance()
+        i["kd"] = kd
+    parent = list(range(len(isl)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def inside(p, b):
+        hit = b["bvh"].find_nearest(p)
+        return hit[0] is not None and (hit[0] - p).dot(hit[1]) > 0
+
+    def near(a, b):
+        # surface distance (a vertex can sit on the middle of a big face), sampled both ways
+        best = float("inf")
+        for x, y in ((a, b), (b, a)):
+            step = max(1, len(x["co"]) // 400)
+            for c in x["co"][::step]:
+                hit = y["bvh"].find_nearest(c)
+                if hit[0] is not None:
+                    best = min(best, hit[3])
+        return best
+
+    for x in range(len(isl)):
+        for y in range(x + 1, len(isl)):
+            a, b = isl[x], isl[y]
+            if any(a["min"][k] > b["max"][k] + gap_tol or b["min"][k] > a["max"][k] + gap_tol for k in range(3)):
+                continue
+            ok = bool(a["bvh"].overlap(b["bvh"]))
+            if not ok:
+                ca = (a["min"] + a["max"]) / 2
+                cb = (b["min"] + b["max"]) / 2
+                ok = inside(ca, b) or inside(cb, a) or near(a, b) <= gap_tol
+            if ok:
+                parent[find(x)] = find(y)
+    groups = {}
+    for k in range(len(isl)):
+        groups.setdefault(find(k), []).append(k)
+    low = min(range(len(isl)), key=lambda k: isl[k]["min"].z)
+    main = find(low)
+    floating = []
+    for g, ks in groups.items():
+        if g == main:
+            continue
+        parts = sorted({isl[k]["part"] for k in ks})
+        objs_ = sorted({isl[k]["object"] for k in ks})
+        gap = min(near(isl[k], isl[m]) for k in ks for m in groups[main])
+        mn = Vector((min(isl[k]["min"].x for k in ks), min(isl[k]["min"].y for k in ks), min(isl[k]["min"].z for k in ks)))
+        mx = Vector((max(isl[k]["max"].x for k in ks), max(isl[k]["max"].y for k in ks), max(isl[k]["max"].z for k in ks)))
+        allowed = any(p in allow_floating for p in parts) or any(o in allow_floating for o in objs_)
+        floating.append({"parts": parts, "objects": objs_, "pieces": len(ks), "gap_m": round(gap, 4),
+                         "center_m": [round(v, 4) for v in (mn + mx) / 2], "allowed": allowed})
+    floating.sort(key=lambda f: -f["gap_m"])
+    base = isl[low]["min"].z
+    return {"pieces": len(isl), "groups": len(groups), "floating": floating,
+            "unexpected_floating": sum(1 for f in floating if not f["allowed"]),
+            "lowest_z_m": round(base, 4), "grounded": abs(base - ground_z) <= max(gap_tol, 0.001),
+            "main_parts": sorted({isl[k]["part"] for k in groups[main]})}
+
+
+# --------------------------------------------------------------------------
+# contact sheets, render cache, compact results
+# --------------------------------------------------------------------------
+
+def _read_rgba(path):
+    import numpy as np
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        w, h = img.size
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+    finally:
+        bpy.data.images.remove(img)
+    px = px.reshape(h, w, 4)
+    a = px[:, :, 3:4]
+    px[:, :, :3] = px[:, :, :3] * a + (1.0 - a)  # flatten onto white
+    px[:, :, 3] = 1.0
+    return px
+
+
+def contact_sheet(paths, out, cols=2, gap=8):
+    """Stitch images into one grid image (left to right, top to bottom), on white."""
+    import numpy as np
+    imgs = [_read_rgba(p) for p in paths]
+    ch = max(i.shape[0] for i in imgs)
+    cw = max(i.shape[1] for i in imgs)
+    cols = max(1, min(cols, len(imgs)))
+    rows = (len(imgs) + cols - 1) // cols
+    H, W = rows * ch + (rows - 1) * gap, cols * cw + (cols - 1) * gap
+    sheet = np.ones((H, W, 4), dtype=np.float32)
+    for i, im in enumerate(imgs):
+        r, c = divmod(i, cols)
+        top = H - (r * (ch + gap)) - ch  # pixel rows are stored bottom-up
+        y0 = top + (ch - im.shape[0])
+        x0 = c * (cw + gap)
+        sheet[y0:y0 + im.shape[0], x0:x0 + im.shape[1]] = im
+    img = bpy.data.images.new("bf_sheet_tmp", W, H, alpha=True)
+    try:
+        img.pixels.foreach_set(sheet.ravel())
+        img.filepath_raw = out
+        img.file_format = 'PNG'
+        img.save()
+    finally:
+        bpy.data.images.remove(img)
+    return {"path": _p(out), "images": len(imgs), "size": [W, H]}
+
+
+def _state_hash():
+    """Everything a render depends on: the fingerprint plus lights, world, cameras, colour
+    management, modifier settings and hair curves (the fingerprint alone misses those)."""
+    rows = [fingerprint()["fingerprint"]]
+    scene = bpy.context.scene
+
+    def props(idb):
+        vals = []
+        for p in idb.bl_rna.properties:
+            if p.identifier in ("rna_type", "name") or p.type in ("POINTER", "COLLECTION"):
+                continue
+            try:
+                v = getattr(idb, p.identifier)
+            except Exception:
+                continue
+            try:
+                v = [round(x, 5) for x in v]
+            except TypeError:
+                v = round(v, 5) if isinstance(v, float) else v
+            vals.append((p.identifier, v))
+        return vals
+
+    for ob in sorted(scene.objects, key=lambda o: o.name):
+        if ob.get(TEMP_TAG):
+            continue
+        for m in getattr(ob, "modifiers", []):
+            try:  # geometry-nodes inputs live in ID properties; other modifiers have none
+                idp = sorted((k, str(m[k])) for k in m.keys())
+            except TypeError:
+                idp = []
+            rows.append([ob.name, m.name, props(m), idp])
+        if ob.type == 'LIGHT':
+            rows.append([ob.name, props(ob.data)])
+        if ob.type == 'CAMERA':
+            rows.append([ob.name, props(ob.data), props(ob.data.dof)])
+        if ob.type == 'CURVES':
+            pos = ob.data.attributes.get("position")
+            if pos is not None:
+                rows.append([ob.name, len(pos.data), round(sum(v.vector.length for v in pos.data), 4)])
+    w = scene.world
+    if w is not None:
+        rows.append(["world", props(w)])
+        if w.node_tree:
+            for n in w.node_tree.nodes:
+                rows.append([n.name, [str(getattr(i, "default_value", "")) for i in n.inputs]])
+    vs = scene.view_settings
+    rows.append([vs.view_transform, vs.look, round(vs.exposure, 4), round(vs.gamma, 4)])
+    rows.append([o.name for o in scene.objects if o.hide_render])
+    return hashlib.sha1(json.dumps(rows, default=str).encode()).hexdigest()
+
+
+def _cache_get(path, key):
+    import shutil
+    src = os.path.join(os.path.dirname(path), "_cache", key + ".png")
+    if os.path.exists(src):
+        shutil.copyfile(src, path)
+        return True
+    return False
+
+
+def _cache_put(path, key, meta=None):
+    import shutil
+    d = os.path.join(os.path.dirname(path), "_cache")
+    os.makedirs(d, exist_ok=True)
+    if os.path.exists(path):
+        shutil.copyfile(path, os.path.join(d, key + ".png"))
+        with open(os.path.join(d, key + ".json"), "w", encoding="utf-8") as fh:
+            json.dump(meta or {}, fh)
+
+
+def _cache_meta(path, key):
+    p = os.path.join(os.path.dirname(path), "_cache", key + ".json")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as fh:
+            return json.load(fh) or None
+    return None
+
+
+def slim(run_id, label, data):
+    """Save the full result as JSON in the review dir and return only what needs attention.
+
+    Drops zero numbers, empty lists and dicts and None, rounds floats to 4 places, and keeps
+    booleans (False can matter, e.g. "closed"). Assign `result = bf.slim(RUN_ID, "label", bf.mesh_report(...))`.
+    """
+    path = os.path.join(run_dir(run_id, "review"), f"{label}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1, default=str)
+
+    def prune(v):
+        if isinstance(v, dict):
+            out = {k: prune(x) for k, x in v.items()}
+            return {k: x for k, x in out.items() if x not in (None, 0, 0.0, [], {}, "")}
+        if isinstance(v, list):
+            items = [prune(x) for x in v]
+            if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in items) and len(items) > 12:
+                return {"n": len(items), "min": round(min(items), 4), "max": round(max(items), 4)}
+            return [x for x in items if x not in (None, [], {})]
+        if isinstance(v, float):
+            return round(v, 4)
+        return v
+
+    return {"full_json": _p(path), "result": prune(data)}
 
 
 # --------------------------------------------------------------------------
@@ -1169,7 +1783,7 @@ def pose_test(run_id, armature, poses, mesh=None, prefix="pose", render=True, pr
                                        for b in spec}}
             if render and mesh_ob:
                 path = os.path.join(run_dir(run_id, "review"), f"{prefix}_{label}.png")
-                row["render"] = render_view(path, [mesh_ob.name], "PERSP", engine="BLENDER_WORKBENCH", res=700)["path"]
+                row["render"] = render_view(path, [mesh_ob.name], "PERSP", engine="BLENDER_WORKBENCH", res=384)["path"]
             results.append(row)
     finally:
         _load_pose(arm, saved)
@@ -1182,7 +1796,13 @@ def pose_test(run_id, armature, poses, mesh=None, prefix="pose", render=True, pr
             ad.action = saved_action[0]
             ad.action_slot = saved_action[1]
         _refresh_rig(arm)
+    renders = [r["render"] for r in results if r.get("render")]
+    sheet = None
+    if renders:
+        sheet = contact_sheet(renders, os.path.join(run_dir(run_id, "review"), f"{prefix}_sheet.png"),
+                              cols=min(4, len(renders)))["path"]
     return {"armature": armature, "mesh": mesh_ob.name if mesh_ob else None, "results": results,
+            "sheet": sheet, "sheet_layout": " | ".join(r["pose"] for r in results if r.get("render")),
             "rest_pose_restored": True, "action_restored": bool(saved_action)}
 
 

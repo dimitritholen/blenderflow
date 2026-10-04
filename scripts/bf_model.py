@@ -1,0 +1,2131 @@
+"""blenderflow modeling helper, loaded into the running Blender next to bf_blender.
+
+Load it with ``execute_blender_code`` after bf_blender (the loader in the build
+skill does both):
+
+    spec = importlib.util.spec_from_file_location("bf_model", r"<path to this file>")
+    bfm = importlib.util.module_from_spec(spec); spec.loader.exec_module(bfm)
+    bpy.app.driver_namespace["bfm"] = bfm
+
+Later calls fetch it with ``bfm = bpy.app.driver_namespace["bfm"]``. A file
+load (rollback) clears the namespace and the journal context, so reload and
+call ``bfm.begin(run_id, phase)`` again.
+
+What it gives the modeler:
+
+* An artist-level vocabulary. Select faces by part, normal and region instead
+  of by index; then extrude, inset, bevel, add an edge loop at a height, pull
+  vertices with falloff, smooth. Every operation reports what it touched and
+  how the mesh changed, so a wrong selection shows up immediately.
+* Parts as vertex groups. ``block(..., part="ear.L")`` and ``assign_part``
+  give regions stable names that survive operations and fix rounds.
+* A modeling plan with a blueprint: front and side outlines in metres, the
+  techniques per part, and which part carries which identity trait.
+* Reference images (from an image model) placed as image empties at real
+  scale, plus a mask and consistency check against the plan.
+* Silhouette matching: the model's exact orthographic silhouette (projected
+  triangles, no render needed) against the reference or blueprint, as metric
+  IoU and shape IoU, with a diff image as evidence.
+* Step sheets: four Workbench views in one image with the target outline drawn
+  over the front and side views.
+* A modeling journal in the run dir: every operation, with the reason.
+
+Guides (blueprint curves, reference empties) live in the collection
+``BF_Guides``. They never render and are removed with ``remove_guides()``.
+All functions return plain JSON-serialisable data.
+"""
+
+import bpy
+import bmesh
+import importlib.util
+import json
+import math
+import os
+import time
+from collections import deque
+
+import numpy as np
+from mathutils import Euler, Matrix, Vector
+
+GUIDES = "BF_Guides"
+GUIDE_TAG = "bf_guide"
+TECHNIQUES = ("box", "primitive", "revolve", "tube", "skin", "boolean", "geometry_nodes", "curve", "other")
+VIEW_KEYS = {"front": "FRONT", "side": "LEFT", "top": "TOP"}
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_CTX = {"run_id": None, "phase": None}
+
+
+# --------------------------------------------------------------------------
+# plumbing
+# --------------------------------------------------------------------------
+
+def _bf():
+    """bf_blender, from the namespace or loaded from next to this file."""
+    bf = bpy.app.driver_namespace.get("bf")
+    if bf is None:
+        spec = importlib.util.spec_from_file_location("bf_blender", os.path.join(_HERE, "bf_blender.py"))
+        bf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bf)
+        bpy.app.driver_namespace["bf"] = bf
+    return bf
+
+
+def _p(path):
+    return path.replace("\\", "/")
+
+
+def _r(v, n=4):
+    return round(float(v), n)
+
+
+def _vec(v):
+    return [_r(x) for x in v]
+
+
+def _obj(name):
+    ob = bpy.data.objects.get(name) if isinstance(name, str) else name
+    if ob is None:
+        raise ValueError(f"object not found: {name}")
+    if ob.type != 'MESH':
+        raise ValueError(f"{ob.name} is a {ob.type}, not a mesh")
+    return ob
+
+
+def _object_mode():
+    ob = bpy.context.view_layer.objects.active
+    if ob is not None and ob.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def _ref_dir(run_id):
+    return _bf().run_dir(run_id, "reference")
+
+
+def _plan_path(run_id):
+    return os.path.join(_bf().run_dir(run_id), "plan.json")
+
+
+def _load_plan(run_id):
+    path = _plan_path(run_id)
+    if not os.path.exists(path):
+        raise RuntimeError("no plan.json yet: call save_plan(run_id, plan) first")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _view_axes(view):
+    """(right, up, look) world vectors of an orthographic view."""
+    rot = _bf().VIEWS[VIEW_KEYS.get(view, view).upper()].to_matrix()
+    return rot @ Vector((1, 0, 0)), rot @ Vector((0, 1, 0)), rot @ Vector((0, 0, -1))
+
+
+def _plan_bbox(plan):
+    if plan.get("bbox_m"):
+        mn, mx = plan["bbox_m"]
+        return Vector(mn), Vector(mx)
+    d = plan["dimensions_m"]
+    return Vector((-d["width"] / 2, -d["depth"] / 2, 0.0)), Vector((d["width"] / 2, d["depth"] / 2, d["height"]))
+
+
+def _project_extent(view, mn, mx):
+    right, up, _ = _view_axes(view)
+    corners = [Vector((x, y, z)) for x in (mn.x, mx.x) for y in (mn.y, mx.y) for z in (mn.z, mx.z)]
+    hs = [c.dot(right) for c in corners]
+    vs = [c.dot(up) for c in corners]
+    return min(hs), max(hs), min(vs), max(vs)
+
+
+# --------------------------------------------------------------------------
+# journal
+# --------------------------------------------------------------------------
+
+def begin(run_id, phase):
+    """Start (or resume) journalling for a phase. Call after every helper load."""
+    _CTX["run_id"], _CTX["phase"] = run_id, phase
+    path = os.path.join(_bf().run_dir(run_id), "modeling_journal.md")
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(f"\n## {phase} ({time.strftime('%H:%M:%S')})\n")
+    return {"journal": _p(path), "phase": phase}
+
+
+def note(text):
+    """Add a line of reasoning to the journal (a decision, an observation)."""
+    _write_journal(f"- note: {text}")
+    return {"noted": True}
+
+
+def _write_journal(line):
+    if not _CTX["run_id"]:
+        return False
+    path = os.path.join(_bf().run_dir(_CTX["run_id"]), "modeling_journal.md")
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(line.rstrip() + "\n")
+    return True
+
+
+def _log(op, ob, args, out, why):
+    short = ", ".join(f"{k}={v}" for k, v in args.items() if v is not None)
+    msg = f"- {op}({ob.name if ob else ''}{', ' if short else ''}{short})"
+    msg += f" -> faces {out.get('faces')}, d_faces {out.get('delta_faces')}, non-manifold {out.get('non_manifold_edges')}"
+    if why:
+        msg += f" | why: {why}"
+    if not _write_journal(msg):
+        out.setdefault("warnings", []).append("journal off: call bfm.begin(run_id, phase) after loading the helper")
+    return out
+
+
+# --------------------------------------------------------------------------
+# bmesh helpers and the per-operation report
+# --------------------------------------------------------------------------
+
+def _bm(ob):
+    _object_mode()
+    bpy.context.view_layer.update()  # matrix_world is stale after a location change until the depsgraph runs
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    return bm
+
+
+def _commit(ob, bm):
+    bm.normal_update()
+    bm.to_mesh(ob.data)
+    ob.data.update()
+    bm.free()
+
+
+def _stats(ob):
+    me = ob.data
+    nm = 0
+    counts = {}
+    for p in me.polygons:
+        for ek in p.edge_keys:
+            counts[ek] = counts.get(ek, 0) + 1
+    nm = sum(1 for c in counts.values() if c != 2)
+    return {"verts": len(me.vertices), "faces": len(me.polygons), "non_manifold_edges": nm}
+
+
+def _dims(ob):
+    bpy.context.view_layer.update()
+    pts = [ob.matrix_world @ Vector(c) for c in ob.bound_box]
+    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    return mn, mx
+
+
+def _report(op, ob, before, extra=None):
+    after = _stats(ob)
+    mn, mx = _dims(ob)
+    out = {"op": op, "object": ob.name, **after,
+           "delta_verts": after["verts"] - before["verts"],
+           "delta_faces": after["faces"] - before["faces"],
+           "dimensions_m": _vec(mx - mn), "bbox_m": [_vec(mn), _vec(mx)]}
+    if extra:
+        out.update(extra)
+    if after["non_manifold_edges"] > before["non_manifold_edges"]:
+        out.setdefault("warnings", []).append(
+            f"non-manifold edges rose from {before['non_manifold_edges']} to {after['non_manifold_edges']}")
+    sel = sum(1 for p in ob.data.polygons if p.select)
+    out["selected_faces"] = sel
+    return out
+
+
+def _deform(bm):
+    return bm.verts.layers.deform.verify()
+
+
+def _group_index(ob, part, create=False):
+    vg = ob.vertex_groups.get(part)
+    if vg is None:
+        if not create:
+            raise ValueError(f"{ob.name} has no part '{part}'. Parts: {[g.name for g in ob.vertex_groups]}")
+        vg = ob.vertex_groups.new(name=part)
+    return vg.index
+
+
+def _part_faces(ob, bm, part):
+    gi = _group_index(ob, part)
+    dl = _deform(bm)
+    return [f for f in bm.faces if all(v[dl].get(gi, 0.0) >= 0.5 for v in f.verts)]
+
+
+def _part_verts(ob, bm, part):
+    gi = _group_index(ob, part)
+    dl = _deform(bm)
+    return [v for v in bm.verts if v[dl].get(gi, 0.0) >= 0.5]
+
+
+def _selected_faces(bm):
+    return [f for f in bm.faces if f.select]
+
+
+def _set_selection(bm, faces):
+    for f in bm.faces:
+        f.select = False
+    for e in bm.edges:
+        e.select = False
+    for v in bm.verts:
+        v.select = False
+    for f in faces:
+        f.select = True
+    bm.select_flush(True)
+
+
+def _normal_world(ob, n):
+    return (ob.matrix_world.to_3x3().inverted_safe().transposed() @ n).normalized()
+
+
+def _axis_vec(a):
+    if isinstance(a, str):
+        s = -1.0 if a.startswith("-") else 1.0
+        k = a.strip("+-").upper()
+        return Vector({"X": (s, 0, 0), "Y": (0, s, 0), "Z": (0, 0, s)}[k])
+    return Vector(a).normalized()
+
+
+def _sel_summary(ob, faces):
+    if not faces:
+        return {"count": 0}
+    mw = ob.matrix_world
+    pts = [mw @ v.co for f in faces for v in f.verts]
+    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    n = Vector((0, 0, 0))
+    area = 0.0
+    for f in faces:
+        a = f.calc_area()
+        n += _normal_world(ob, f.normal) * a
+        area += a
+    return {"count": len(faces), "bbox_m": [_vec(mn), _vec(mx)], "center_m": _vec((mn + mx) / 2),
+            "avg_normal": _vec(n.normalized() if n.length > 1e-9 else n), "area_m2": _r(area, 6)}
+
+
+def _scope_faces(ob, bm, part=None, use_selection=True):
+    if part:
+        return _part_faces(ob, bm, part)
+    if use_selection:
+        sel = _selected_faces(bm)
+        if sel:
+            return sel
+    return list(bm.faces)
+
+
+# --------------------------------------------------------------------------
+# blockout primitives (real sizes, transforms baked into the mesh)
+# --------------------------------------------------------------------------
+
+def _new_mesh_object(name, bm, collection=None, location=(0, 0, 0), part=None):
+    me = bpy.data.meshes.new(name)
+    bm.normal_update()
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new(name, me)
+    coll = bpy.data.collections.get(collection) if collection else None
+    if collection and coll is None:
+        coll = bpy.data.collections.new(collection)
+        bpy.context.scene.collection.children.link(coll)
+    (coll or bpy.context.scene.collection).objects.link(ob)
+    ob.location = location
+    bpy.context.view_layer.update()
+    vg = ob.vertex_groups.new(name=part or name)
+    vg.add(list(range(len(me.vertices))), 1.0, 'REPLACE')
+    return ob
+
+
+def block(name, shape="box", size=(1, 1, 1), location=(0, 0, 0), rotation_deg=(0, 0, 0), segments=16,
+          part=None, collection=None, why=None):
+    """Create a blockout primitive at real size. The whole mesh becomes part ``part`` (default: name).
+
+    shape: box | cylinder | cone | sphere. size is the full extent in metres
+    (x, y, z). For a cone, size x/y is the base and the top radius is 0.
+    Rotation is baked into the mesh, so transforms stay clean (scale 1, rotation 0).
+    """
+    _object_mode()
+    bm = bmesh.new()
+    sx, sy, sz = size
+    if shape == "box":
+        bmesh.ops.create_cube(bm, size=1.0)
+    elif shape in ("cylinder", "cone"):
+        bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segments, radius1=0.5,
+                              radius2=0.5 if shape == "cylinder" else 0.0, depth=1.0)
+    elif shape == "sphere":
+        bmesh.ops.create_uvsphere(bm, u_segments=segments, v_segments=max(6, segments // 2), radius=0.5)
+    else:
+        raise ValueError("shape must be box, cylinder, cone or sphere")
+    if shape == "cone":
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
+    rot = Euler([math.radians(a) for a in rotation_deg]).to_matrix().to_4x4()
+    bmesh.ops.transform(bm, matrix=rot @ Matrix.Diagonal((sx, sy, sz, 1.0)), verts=bm.verts)
+    ob = _new_mesh_object(name, bm, collection, location, part)
+    before = {"verts": 0, "faces": 0, "non_manifold_edges": 0}
+    out = _report("block", ob, before, {"part": part or name})
+    return _log("block", ob, {"shape": shape, "size": list(size), "location": list(location)}, out, why)
+
+
+def revolve(name, profile, segments=24, location=(0, 0, 0), part=None, collection=None, why=None):
+    """Spin a profile around the Z axis (bottles, vases, wheels, heads seen from the side).
+
+    profile: [[radius, z], ...] from bottom to top, in metres. Points with radius 0
+    close the shape on the axis.
+    """
+    _object_mode()
+    bm = bmesh.new()
+    vs = [bm.verts.new((max(r, 0.0), 0.0, z)) for r, z in profile]
+    edges = [bm.edges.new((vs[i], vs[i + 1])) for i in range(len(vs) - 1)]
+    bmesh.ops.spin(bm, geom=vs + edges, cent=(0, 0, 0), axis=(0, 0, 1), angle=math.tau, steps=segments,
+                   use_merge=True)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    ob = _new_mesh_object(name, bm, collection, location, part)
+    out = _report("revolve", ob, {"verts": 0, "faces": 0, "non_manifold_edges": 0}, {"part": part or name})
+    return _log("revolve", ob, {"points": len(profile), "segments": segments}, out, why)
+
+
+def tube(name, points, radius, segments=8, caps=True, location=(0, 0, 0), part=None, collection=None, why=None):
+    """A mesh tube along a polyline (handles, cables, tails, whiskers). points: [[x, y, z], ...] in metres."""
+    _object_mode()
+    cu = bpy.data.curves.new(name + "_path", 'CURVE')
+    cu.dimensions = '3D'
+    sp = cu.splines.new('POLY')
+    sp.points.add(len(points) - 1)
+    for p, co in zip(sp.points, points):
+        p.co = (co[0], co[1], co[2], 1.0)
+    cu.bevel_depth = radius
+    cu.bevel_resolution = max(0, segments // 4 - 1)
+    cu.use_fill_caps = caps
+    tmp = bpy.data.objects.new(name + "_path", cu)
+    bpy.context.scene.collection.objects.link(tmp)
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg))
+    bpy.data.objects.remove(tmp, do_unlink=True)
+    bpy.data.curves.remove(cu)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bpy.data.meshes.remove(me)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
+    ob = _new_mesh_object(name, bm, collection, location, part)
+    out = _report("tube", ob, {"verts": 0, "faces": 0, "non_manifold_edges": 0}, {"part": part or name})
+    return _log("tube", ob, {"points": len(points), "radius": radius}, out, why)
+
+
+def skin_blockout(name, nodes, subsurf=1, location=(0, 0, 0), part=None, collection=None, why=None):
+    """Organic blockout from a skeleton of spheres (creatures, limbs, trunks).
+
+    nodes: [{"name": "hip", "co": [x, y, z], "radius": 0.1, "parent": None}, ...]
+    The first node without a parent is the skin root. Adds Skin (+ Subsurf)
+    modifiers; call apply_modifiers(name) once the proportions are right, then
+    refine the mesh with the other operations.
+    """
+    _object_mode()
+    bm = bmesh.new()
+    idx = {}
+    for n in nodes:
+        idx[n["name"]] = bm.verts.new(n["co"])
+    for n in nodes:
+        if n.get("parent"):
+            bm.edges.new((idx[n["parent"]], idx[n["name"]]))
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new(name, me)
+    coll = bpy.data.collections.get(collection) if collection else None
+    if collection and coll is None:
+        coll = bpy.data.collections.new(collection)
+        bpy.context.scene.collection.children.link(coll)
+    (coll or bpy.context.scene.collection).objects.link(ob)
+    ob.location = location
+    ob.modifiers.new("Skin", 'SKIN')
+    order = list(idx)
+    sv = me.skin_vertices[0].data
+    root_done = False
+    for i, n in enumerate(nodes):
+        r = n["radius"]
+        sv[order.index(n["name"])].radius = (r, r)
+        if not n.get("parent") and not root_done:
+            sv[order.index(n["name"])].use_root = True
+            root_done = True
+    if subsurf:
+        m = ob.modifiers.new("Subdivision", 'SUBSURF')
+        m.levels = m.render_levels = subsurf
+    ob["bf_part_on_apply"] = part or name
+    dg = bpy.context.evaluated_depsgraph_get()
+    ev = ob.evaluated_get(dg)
+    mn = Vector((min((ev.matrix_world @ Vector(c)).x for c in ev.bound_box),
+                 min((ev.matrix_world @ Vector(c)).y for c in ev.bound_box),
+                 min((ev.matrix_world @ Vector(c)).z for c in ev.bound_box)))
+    mx = Vector((max((ev.matrix_world @ Vector(c)).x for c in ev.bound_box),
+                 max((ev.matrix_world @ Vector(c)).y for c in ev.bound_box),
+                 max((ev.matrix_world @ Vector(c)).z for c in ev.bound_box)))
+    out = {"op": "skin_blockout", "object": ob.name, "nodes": len(nodes), "modifiers": [m.name for m in ob.modifiers],
+           "evaluated_dimensions_m": _vec(mx - mn), "next": "apply_modifiers(name) when the proportions are right"}
+    _write_journal(f"- skin_blockout({name}, nodes={len(nodes)})" + (f" | why: {why}" if why else ""))
+    return out
+
+
+def apply_modifiers(name, names=None, why=None):
+    """Apply modifiers (all, or the named ones) so the mesh can be edited further."""
+    ob = _obj(name)
+    _object_mode()
+    before = _stats(ob)
+    applied = []
+    for m in list(ob.modifiers):
+        mname = m.name
+        if names and mname not in names:
+            continue
+        with bpy.context.temp_override(object=ob, active_object=ob):
+            bpy.ops.object.modifier_apply(modifier=mname)
+        applied.append(mname)
+    part = ob.get("bf_part_on_apply")
+    if part:
+        vg = ob.vertex_groups.get(part) or ob.vertex_groups.new(name=part)
+        vg.add(list(range(len(ob.data.vertices))), 1.0, 'REPLACE')
+        del ob["bf_part_on_apply"]
+    out = _report("apply_modifiers", ob, before, {"applied": applied})
+    return _log("apply_modifiers", ob, {"names": names}, out, why)
+
+
+def mirror(name, axis="X", clipping=True, merge=True, why=None):
+    """Add a Mirror modifier (model one half, the other follows). Keeps it live; apply later if needed."""
+    ob = _obj(name)
+    m = ob.modifiers.get("Mirror") or ob.modifiers.new("Mirror", 'MIRROR')
+    m.use_axis[0], m.use_axis[1], m.use_axis[2] = ("X" in axis), ("Y" in axis), ("Z" in axis)
+    m.use_clip = clipping
+    m.use_mirror_merge = merge
+    out = {"op": "mirror", "object": ob.name, "axis": axis, "clipping": clipping,
+           "modifiers": [x.name for x in ob.modifiers]}
+    _write_journal(f"- mirror({ob.name}, axis={axis})" + (f" | why: {why}" if why else ""))
+    return out
+
+
+# --------------------------------------------------------------------------
+# parts and selection
+# --------------------------------------------------------------------------
+
+def assign_part(name, part, exclusive=True, why=None):
+    """Name the currently selected faces as a part (vertex group).
+
+    New geometry inherits the parts of what it was extruded from, so a leg
+    extruded from the seat starts as "seat". assign_part moves it: with
+    exclusive=True, vertices used only by the selected faces leave their other
+    parts. Vertices on the border stay in both parts (they are the joint).
+    """
+    ob = _obj(name)
+    bm = _bm(ob)
+    faces = _selected_faces(bm)
+    if not faces:
+        bm.free()
+        raise ValueError("nothing selected: call select(...) first")
+    gi = _group_index(ob, part, create=True)
+    dl = _deform(bm)
+    fset = set(faces)
+    for f in faces:
+        for v in f.verts:
+            if exclusive and all(lf in fset for lf in v.link_faces):
+                for k in [k for k in v[dl].keys() if k != gi]:
+                    del v[dl][k]
+            v[dl][gi] = 1.0
+    summ = _sel_summary(ob, faces)
+    _commit(ob, bm)
+    out = {"op": "assign_part", "object": ob.name, "part": part, "selection": summ}
+    _write_journal(f"- assign_part({ob.name}, {part}, faces={summ['count']})" + (f" | why: {why}" if why else ""))
+    return out
+
+
+def parts(name):
+    """List the parts of an object with face counts and world bounding boxes."""
+    ob = _obj(name)
+    bm = _bm(ob)
+    out = {}
+    for vg in ob.vertex_groups:
+        faces = _part_faces(ob, bm, vg.name)
+        out[vg.name] = _sel_summary(ob, faces)
+    bm.free()
+    return {"object": ob.name, "parts": out}
+
+
+def select(name, part=None, normal=None, max_angle=35.0, within=None, extend=False):
+    """Select faces the way an artist would describe them.
+
+    part: only faces of this part. normal: "+Z", "-Y" or a vector; keeps faces
+    whose world normal is within max_angle degrees. within: [[xmin, ymin, zmin],
+    [xmax, ymax, zmax]] world box for face centres. extend: add to the selection.
+    Returns what got selected; check it before you operate.
+    """
+    ob = _obj(name)
+    bm = _bm(ob)
+    faces = _part_faces(ob, bm, part) if part else list(bm.faces)
+    mw = ob.matrix_world
+    if normal is not None:
+        nv = _axis_vec(normal)
+        lim = math.cos(math.radians(max_angle))
+        faces = [f for f in faces if _normal_world(ob, f.normal).dot(nv) >= lim]
+    if within is not None:
+        mn, mx = Vector(within[0]), Vector(within[1])
+        def inside(f):
+            c = mw @ f.calc_center_median()
+            return all(mn[i] - 1e-6 <= c[i] <= mx[i] + 1e-6 for i in range(3))
+        faces = [f for f in faces if inside(f)]
+    if extend:
+        faces = list({*faces, *_selected_faces(bm)})
+    _set_selection(bm, faces)
+    summ = _sel_summary(ob, faces)
+    _commit(ob, bm)
+    out = {"op": "select", "object": ob.name, "selection": summ}
+    if not faces:
+        out["warnings"] = ["selection is empty: loosen max_angle or the box"]
+    return out
+
+
+# --------------------------------------------------------------------------
+# operations on the selection (or a part)
+# --------------------------------------------------------------------------
+
+def extrude(name, distance, direction=None, part=None, why=None):
+    """Extrude the selected faces (or a part) as one region by ``distance`` metres.
+
+    direction: None = average face normal; or "+Z", "-X", or a vector. The new
+    cap becomes the selection, ready for the next step.
+    """
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    faces = _scope_faces(ob, bm, part)
+    if len(faces) == len(bm.faces) and not part:
+        bm.free()
+        raise ValueError("nothing selected: select faces (or pass part=) before extruding")
+    if direction is None:
+        n = Vector((0, 0, 0))
+        for f in faces:
+            n += f.normal * f.calc_area()
+        d_local = n.normalized()
+    else:
+        d_world = _axis_vec(direction)
+        d_local = (ob.matrix_world.to_3x3().inverted_safe() @ d_world).normalized()
+    ret = bmesh.ops.extrude_face_region(bm, geom=faces)
+    new_verts = [g for g in ret["geom"] if isinstance(g, bmesh.types.BMVert)]
+    new_faces = [g for g in ret["geom"] if isinstance(g, bmesh.types.BMFace)]
+    bmesh.ops.delete(bm, geom=faces, context='FACES')
+    bmesh.ops.translate(bm, vec=d_local * distance, verts=new_verts)
+    _set_selection(bm, new_faces)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    summ = _sel_summary(ob, new_faces)
+    _commit(ob, bm)
+    out = _report("extrude", ob, before, {"selection": summ})
+    return _log("extrude", ob, {"distance": distance, "direction": direction, "part": part}, out, why)
+
+
+def inset(name, thickness, depth=0.0, individual=False, part=None, why=None):
+    """Inset the selected faces (panels, eye sockets, rims). The inner faces stay selected."""
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    faces = _scope_faces(ob, bm, part)
+    if individual:
+        bmesh.ops.inset_individual(bm, faces=faces, thickness=thickness, depth=depth, use_even_offset=True)
+    else:
+        bmesh.ops.inset_region(bm, faces=faces, thickness=thickness, depth=depth, use_even_offset=True)
+    _set_selection(bm, faces)
+    summ = _sel_summary(ob, faces)
+    _commit(ob, bm)
+    out = _report("inset", ob, before, {"selection": summ})
+    return _log("inset", ob, {"thickness": thickness, "depth": depth, "part": part}, out, why)
+
+
+def bevel(name, width, segments=2, angle=30.0, part=None, boundary_only=False, why=None):
+    """Bevel edges whose faces meet at more than ``angle`` degrees.
+
+    Scope: part, else the selection, else the whole object. boundary_only bevels
+    only the outline of the selection (e.g. the rim of an inset panel).
+    """
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    faces = set(_scope_faces(ob, bm, part))
+    edges = set()
+    for f in faces:
+        for e in f.edges:
+            lf = e.link_faces
+            if len(lf) != 2:
+                continue
+            if boundary_only:
+                if (lf[0] in faces) != (lf[1] in faces):
+                    edges.add(e)
+            elif lf[0] in faces and lf[1] in faces and math.degrees(e.calc_face_angle(0.0)) >= angle:
+                edges.add(e)
+    if not edges:
+        bm.free()
+        out = {"op": "bevel", "object": ob.name, "edges": 0, "warnings": ["no edges matched: lower angle or check scope"]}
+        return out
+    bmesh.ops.bevel(bm, geom=list(edges), offset=width, offset_type='OFFSET', segments=segments, profile=0.5,
+                    affect='EDGES', clamp_overlap=True)
+    _commit(ob, bm)
+    out = _report("bevel", ob, before, {"edges_beveled": len(edges)})
+    return _log("bevel", ob, {"width": width, "segments": segments, "angle": angle, "part": part}, out, why)
+
+
+def loop_cut(name, axis="Z", at=0.0, part=None, why=None):
+    """Add an edge loop where the plane ``axis = at`` (world) crosses the mesh or a part.
+
+    The human version: "add a loop at knee height" is loop_cut(body, "Z", 0.25, part="leg.L").
+    """
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    faces = _part_faces(ob, bm, part) if part else list(bm.faces)
+    geom = list({*faces, *(e for f in faces for e in f.edges), *(v for f in faces for v in f.verts)})
+    a = _axis_vec(axis.strip("+-") if isinstance(axis, str) else axis)
+    inv = ob.matrix_world.inverted_safe()
+    co_l = inv @ (a * at)
+    no_l = (ob.matrix_world.to_3x3().transposed() @ a).normalized()
+    ret = bmesh.ops.bisect_plane(bm, geom=geom, plane_co=co_l, plane_no=no_l, dist=1e-6)
+    cut_edges = [g for g in ret["geom_cut"] if isinstance(g, bmesh.types.BMEdge)]
+    _commit(ob, bm)
+    out = _report("loop_cut", ob, before, {"new_loop_edges": len(cut_edges)})
+    if not cut_edges:
+        out.setdefault("warnings", []).append("plane missed the geometry: check axis/at against the part bbox")
+    return _log("loop_cut", ob, {"axis": axis, "at": at, "part": part}, out, why)
+
+
+def _scope_verts(ob, bm, part):
+    if part:
+        return _part_verts(ob, bm, part)
+    sel = _selected_faces(bm)
+    if sel:
+        return list({v for f in sel for v in f.verts})
+    return list(bm.verts)
+
+
+def move(name, offset, part=None, why=None):
+    """Move the selection (or a part) by a world offset in metres."""
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    vs = _scope_verts(ob, bm, part)
+    d = ob.matrix_world.to_3x3().inverted_safe() @ Vector(offset)
+    bmesh.ops.translate(bm, vec=d, verts=vs)
+    _commit(ob, bm)
+    out = _report("move", ob, before, {"verts_moved": len(vs)})
+    return _log("move", ob, {"offset": list(offset), "part": part}, out, why)
+
+
+def scale(name, factor, pivot=None, part=None, why=None):
+    """Scale the selection (or a part) around a world pivot (default: its centre). factor: number or [x, y, z]."""
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    vs = _scope_verts(ob, bm, part)
+    f3 = (factor,) * 3 if isinstance(factor, (int, float)) else tuple(factor)
+    mw = ob.matrix_world
+    if pivot is None:
+        pts = [mw @ v.co for v in vs]
+        mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+        mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+        pivot = (mn + mx) / 2
+    pivot = Vector(pivot)
+    inv = mw.inverted_safe()
+    for v in vs:
+        w = mw @ v.co
+        w = pivot + Vector(((w - pivot).x * f3[0], (w - pivot).y * f3[1], (w - pivot).z * f3[2]))
+        v.co = inv @ w
+    _commit(ob, bm)
+    out = _report("scale", ob, before, {"verts_scaled": len(vs), "pivot": _vec(pivot)})
+    return _log("scale", ob, {"factor": factor, "part": part}, out, why)
+
+
+def rotate(name, axis="Z", degrees=0.0, pivot=None, part=None, why=None):
+    """Rotate the selection (or a part) around a world axis through a pivot (default: its centre)."""
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    vs = _scope_verts(ob, bm, part)
+    mw = ob.matrix_world
+    if pivot is None:
+        pts = [mw @ v.co for v in vs]
+        pivot = sum(pts, Vector()) / max(len(pts), 1)
+    pivot = Vector(pivot)
+    rot = Matrix.Rotation(math.radians(degrees), 3, _axis_vec(axis))
+    inv = mw.inverted_safe()
+    for v in vs:
+        v.co = inv @ (pivot + rot @ (mw @ v.co - pivot))
+    _commit(ob, bm)
+    out = _report("rotate", ob, before, {"verts_rotated": len(vs), "pivot": _vec(pivot)})
+    return _log("rotate", ob, {"axis": axis, "degrees": degrees, "part": part}, out, why)
+
+
+def pull(name, center, offset, radius, falloff="SMOOTH", part=None, why=None):
+    """Push or pull vertices with a soft falloff (proportional editing).
+
+    Every vertex within ``radius`` metres of ``center`` (world) moves by
+    ``offset`` times a weight that fades to 0 at the radius.
+    falloff: SMOOTH | SPHERE | LINEAR | CONSTANT.
+    """
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    vs = _part_verts(ob, bm, part) if part else list(bm.verts)
+    mw = ob.matrix_world
+    inv3 = mw.to_3x3().inverted_safe()
+    c = Vector(center)
+    off_l = inv3 @ Vector(offset)
+    moved = 0
+    for v in vs:
+        d = (mw @ v.co - c).length
+        if d >= radius:
+            continue
+        t = d / radius
+        w = {"SMOOTH": 1 - (3 * t * t - 2 * t * t * t), "SPHERE": math.sqrt(max(0.0, 1 - t * t)),
+             "LINEAR": 1 - t, "CONSTANT": 1.0}[falloff.upper()]
+        v.co += off_l * w
+        moved += 1
+    _commit(ob, bm)
+    out = _report("pull", ob, before, {"verts_moved": moved})
+    if not moved:
+        out.setdefault("warnings", []).append("no vertices within radius of center")
+    return _log("pull", ob, {"center": list(center), "offset": list(offset), "radius": radius, "part": part}, out, why)
+
+
+def smooth(name, factor=0.5, iterations=2, part=None, why=None):
+    """Relax vertices (soften lumpy organic forms). Scope: part, selection or whole mesh."""
+    ob = _obj(name)
+    before = _stats(ob)
+    bm = _bm(ob)
+    vs = _scope_verts(ob, bm, part)
+    has_mirror = any(m.type == 'MIRROR' and m.use_clip for m in ob.modifiers)
+    for _ in range(iterations):
+        bmesh.ops.smooth_vert(bm, verts=vs, factor=factor, use_axis_x=True, use_axis_y=True, use_axis_z=True,
+                              mirror_clip_x=has_mirror, clip_dist=1e-4)
+    _commit(ob, bm)
+    out = _report("smooth", ob, before, {"verts": len(vs)})
+    return _log("smooth", ob, {"factor": factor, "iterations": iterations, "part": part}, out, why)
+
+
+def describe(name):
+    """Snapshot of an object for the modeler: stats, dimensions, parts, modifiers."""
+    ob = _obj(name)
+    mn, mx = _dims(ob)
+    return {"object": ob.name, **_stats(ob), "dimensions_m": _vec(mx - mn), "bbox_m": [_vec(mn), _vec(mx)],
+            "modifiers": [m.name for m in ob.modifiers], "parts": parts(name)["parts"]}
+
+
+# --------------------------------------------------------------------------
+# masks: rasterising silhouettes in metric space
+# --------------------------------------------------------------------------
+
+class _Grid:
+    """A metric 2D grid over a view: h (right) and v (up) in metres."""
+
+    def __init__(self, h0, h1, v0, v1, res=320, margin=0.06):
+        span = max(h1 - h0, v1 - v0, 1e-6)
+        pad = span * margin
+        self.h0, self.v0 = h0 - pad, v0 - pad
+        self.px = (span + 2 * pad) / res
+        self.w = max(1, int(math.ceil((h1 - h0 + 2 * pad) / self.px)))
+        self.h = max(1, int(math.ceil((v1 - v0 + 2 * pad) / self.px)))
+
+    def centers(self):
+        hs = self.h0 + (np.arange(self.w) + 0.5) * self.px
+        vs = self.v0 + (np.arange(self.h) + 0.5) * self.px
+        return hs, vs
+
+
+def _mesh_tris_2d(objs, view):
+    right, up, _ = _view_axes(view)
+    dg = bpy.context.evaluated_depsgraph_get()
+    out = []
+    for ob in objs:
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        try:
+            me.calc_loop_triangles()
+            n = len(me.vertices)
+            co = np.empty(n * 3, dtype=np.float64)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(n, 3)
+            mw = np.array(ev.matrix_world)
+            co = co @ mw[:3, :3].T + mw[:3, 3]
+            t = len(me.loop_triangles)
+            idx = np.empty(t * 3, dtype=np.int64)
+            me.loop_triangles.foreach_get("vertices", idx)
+            idx = idx.reshape(t, 3)
+            h = co @ np.array(right)
+            v = co @ np.array(up)
+            out.append(np.stack([h[idx], v[idx]], axis=-1))
+        finally:
+            ev.to_mesh_clear()
+    return np.concatenate(out) if out else np.zeros((0, 3, 2))
+
+
+def _raster_tris(tris, grid):
+    mask = np.zeros((grid.h, grid.w), dtype=bool)
+    if len(tris) == 0:
+        return mask
+    hs, vs = grid.centers()
+    px = (tris[:, :, 0] - grid.h0) / grid.px - 0.5
+    py = (tris[:, :, 1] - grid.v0) / grid.px - 0.5
+    x0 = np.clip(np.floor(px.min(1)).astype(int), 0, grid.w - 1)
+    x1 = np.clip(np.ceil(px.max(1)).astype(int), 0, grid.w - 1)
+    y0 = np.clip(np.floor(py.min(1)).astype(int), 0, grid.h - 1)
+    y1 = np.clip(np.ceil(py.max(1)).astype(int), 0, grid.h - 1)
+    for i in range(len(tris)):
+        (ax, ay), (bx, by), (cx, cy) = zip(px[i], py[i])
+        area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if abs(area) < 1e-12:
+            continue
+        xs = np.arange(x0[i], x1[i] + 1)
+        ys = np.arange(y0[i], y1[i] + 1)
+        X, Y = np.meshgrid(xs, ys)
+        w0 = (bx - X) * (cy - Y) - (by - Y) * (cx - X)
+        w1 = (cx - X) * (ay - Y) - (cy - Y) * (ax - X)
+        w2 = (ax - X) * (by - Y) - (ay - Y) * (bx - X)
+        eps = -1e-9 * abs(area)
+        if area > 0:
+            ins = (w0 >= eps) & (w1 >= eps) & (w2 >= eps)
+        else:
+            ins = (w0 <= -eps) & (w1 <= -eps) & (w2 <= -eps)
+        mask[y0[i]:y1[i] + 1, x0[i]:x1[i] + 1] |= ins
+    return _close(mask)
+
+
+def _shift(m, dy, dx):
+    out = np.zeros_like(m)
+    h, w = m.shape
+    out[max(dy, 0):h + min(dy, 0), max(dx, 0):w + min(dx, 0)] = m[max(-dy, 0):h + min(-dy, 0), max(-dx, 0):w + min(-dx, 0)]
+    return out
+
+
+def _dilate(m):
+    return m | _shift(m, 1, 0) | _shift(m, -1, 0) | _shift(m, 0, 1) | _shift(m, 0, -1)
+
+
+def _erode(m):
+    return m & _shift(m, 1, 0) & _shift(m, -1, 0) & _shift(m, 0, 1) & _shift(m, 0, -1)
+
+
+def _close(m):
+    return _erode(_dilate(m)) | m
+
+
+def _raster_polygon(poly_hv, grid):
+    hs, vs = grid.centers()
+    H, V = np.meshgrid(hs, vs)
+    inside = np.zeros(H.shape, dtype=bool)
+    pts = np.asarray(poly_hv, dtype=np.float64)
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        if y1 == y2:
+            continue
+        cond = (y1 > V) != (y2 > V)
+        xint = x1 + (V - y1) * (x2 - x1) / (y2 - y1)
+        inside ^= cond & (H < xint)
+    return inside
+
+
+def _outline_to_hv(view, pts):
+    """Plan outlines use world pairs: front [x, z], side [y, z], top [x, y]."""
+    right, up, _ = _view_axes(view)
+    out = []
+    for a, b in pts:
+        w = {"front": Vector((a, 0, b)), "side": Vector((0, a, b)), "top": Vector((a, b, 0))}[view]
+        out.append((w.dot(right), w.dot(up)))
+    return out
+
+
+def _bbox_mask(m):
+    ys, xs = np.nonzero(m)
+    if len(xs) == 0:
+        return None
+    return int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+
+
+def _shape_norm(m, G=160):
+    bb = _bbox_mask(m)
+    if bb is None:
+        return np.zeros((G, 1), dtype=bool)
+    x0, x1, y0, y1 = bb
+    crop = m[y0:y1 + 1, x0:x1 + 1]
+    h, w = crop.shape
+    nw = max(1, int(round(w / h * G)))
+    yi = np.minimum((np.arange(G) * h / G).astype(int), h - 1)
+    xi = np.minimum((np.arange(nw) * w / nw).astype(int), w - 1)
+    return crop[yi][:, xi]
+
+
+def _iou(a, b):
+    u = (a | b).sum()
+    return float((a & b).sum() / u) if u else 0.0
+
+
+def _shape_iou(a, b):
+    na, nb = _shape_norm(a), _shape_norm(b)
+    W = max(na.shape[1], nb.shape[1])
+    def pad(m):
+        out = np.zeros((m.shape[0], W), dtype=bool)
+        o = (W - m.shape[1]) // 2
+        out[:, o:o + m.shape[1]] = m
+        return out
+    return _iou(pad(na), pad(nb))
+
+
+def _save_mask_png(path, layers, size=None):
+    """layers: list of (bool mask, rgb). Later layers paint over earlier ones; background white."""
+    h, w = layers[0][0].shape
+    rgba = np.ones((h, w, 4), dtype=np.float32)
+    for m, rgb in layers:
+        rgba[m, 0], rgba[m, 1], rgba[m, 2] = rgb
+    _save_rgba(path, rgba)
+    return _p(path)
+
+
+def _save_rgba(path, rgba):
+    h, w = rgba.shape[:2]
+    img = bpy.data.images.new("bf_tmp_mask", w, h, alpha=True)
+    try:
+        img.pixels.foreach_set(rgba.astype(np.float32).ravel())
+        img.filepath_raw = path
+        img.file_format = 'PNG'
+        img.save()
+    finally:
+        bpy.data.images.remove(img)
+
+
+def _load_rgba(path, max_side=None):
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        w, h = img.size
+        if w == 0 or h == 0:
+            raise RuntimeError(f"could not read image: {path}")
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+    finally:
+        bpy.data.images.remove(img)
+    px = px.reshape(h, w, 4)
+    step = 1
+    if max_side and max(w, h) > max_side:
+        step = int(math.ceil(max(w, h) / max_side))
+        px = px[::step, ::step]
+    return px, step, (w, h)
+
+
+# --------------------------------------------------------------------------
+# plan and blueprint
+# --------------------------------------------------------------------------
+
+def _guides():
+    coll = bpy.data.collections.get(GUIDES)
+    if coll is None:
+        coll = bpy.data.collections.new(GUIDES)
+        bpy.context.scene.collection.children.link(coll)
+    coll.hide_render = True
+    return coll
+
+
+def _tag_guide(ob):
+    ob[GUIDE_TAG] = True
+    ob.hide_render = True
+    ob.hide_select = True
+    return ob
+
+
+def save_plan(run_id, plan):
+    """Validate and store the modeling plan, draw the blueprint guides and a blueprint sheet.
+
+    plan = {
+      "subject": "rabbit", "style": "stylised",
+      "dimensions_m": {"width": x-extent, "depth": y-extent, "height": z-extent},
+      "facing": "-Y",            # the subject looks at the FRONT camera
+      "parts": [{"name": "head", "technique": "skin", "traits": ["muzzle"],
+                 "bbox_m": [[xmin, ymin, zmin], [xmax, ymax, zmax]],  # where the part sits, world metres
+                 "count": 1,          # repeated instances (4 legs, 8 spokes); bbox_m then spans all of them
+                 "floating": false,   # true only if it must not touch the rest (a halo)
+                 "notes": "..."}],
+      "identity_traits": {"long ears": ["ear.L", "ear.R"], ...},
+      "outlines": {"front": [[x, z], ...], "side": [[y, z], ...], "top": [[x, y], ...] (optional)},
+      "bbox_m": [[xmin, ymin, zmin], [xmax, ymax, zmax]]  (optional; default: bottom centre at origin)
+    }
+    Outlines are closed polygons in metres, world coordinates. Front is seen
+    from -Y (x right, z up); side from -X (+y is LEFT in that view, so the face
+    of a subject facing -Y is on the right).
+    """
+    if plan.get("kind") == "scene":
+        return _save_scene_plan(run_id, plan)
+    errors, warnings = [], []
+    for k in ("subject", "dimensions_m", "parts", "identity_traits", "outlines"):
+        if k not in plan:
+            errors.append(f"missing '{k}'")
+    d = plan.get("dimensions_m", {})
+    for k in ("width", "depth", "height"):
+        if not isinstance(d.get(k), (int, float)) or d.get(k, 0) <= 0:
+            errors.append(f"dimensions_m.{k} must be a positive number")
+    names = set()
+    for p in plan.get("parts", []):
+        if "name" not in p:
+            errors.append("every part needs a name")
+            continue
+        names.add(p["name"])
+        if p.get("technique") not in TECHNIQUES:
+            errors.append(f"part {p['name']}: technique must be one of {TECHNIQUES}")
+        bb = p.get("bbox_m")
+        if bb is None:
+            if p.get("technique") != "boolean":
+                errors.append(f"part {p['name']}: needs bbox_m [[xmin,ymin,zmin],[xmax,ymax,zmax]] "
+                              "(only boolean cut-outs may leave it out)")
+        elif (not isinstance(bb, list) or len(bb) != 2 or any(len(c) != 3 for c in bb)
+              or any(bb[0][k] >= bb[1][k] for k in range(3))):
+            errors.append(f"part {p['name']}: bbox_m must be [[min x,y,z],[max x,y,z]] with min < max")
+        c = p.get("count", 1)
+        if not isinstance(c, int) or c < 1:
+            errors.append(f"part {p['name']}: count must be a whole number of at least 1")
+    for trait, owners in plan.get("identity_traits", {}).items():
+        if not owners:
+            errors.append(f"identity trait '{trait}' has no part that builds it")
+        for o in owners:
+            if o not in names:
+                errors.append(f"identity trait '{trait}' names unknown part '{o}'")
+    outl = plan.get("outlines", {})
+    for v in ("front", "side"):
+        if len(outl.get(v, [])) < 3:
+            errors.append(f"outlines.{v} needs at least 3 points")
+    if errors:
+        return {"ok": False, "errors": errors}
+
+    mn, mx = _plan_bbox(plan)
+    span = max(mx - mn)
+    for p in plan["parts"]:
+        bb = p.get("bbox_m")
+        if bb and any(bb[0][k] < mn[k] - 0.05 * span or bb[1][k] > mx[k] + 0.05 * span for k in range(3)):
+            warnings.append(f"part {p['name']} reaches outside the asset's dimensions_m box")
+    for v in [k for k in ("front", "side", "top") if outl.get(k)]:
+        hv = _outline_to_hv(v, outl[v])
+        h0, h1, v0, v1 = _project_extent(v, mn, mx)
+        oh = max(p[0] for p in hv) - min(p[0] for p in hv)
+        ov = max(p[1] for p in hv) - min(p[1] for p in hv)
+        for label, got, want in (("horizontal", oh, h1 - h0), ("vertical", ov, v1 - v0)):
+            if want > 0 and abs(got - want) / want > 0.1:
+                warnings.append(f"outlines.{v} {label} extent {got:.3f} m differs from the plan's {want:.3f} m")
+
+    path = _plan_path(run_id)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, indent=2)
+
+    coll = _guides()
+    created = []
+    for v in [k for k in ("front", "side", "top") if outl.get(k)]:
+        nm = f"BF_Blueprint_{v}"
+        old = bpy.data.objects.get(nm)
+        if old is not None:
+            cu = old.data
+            bpy.data.objects.remove(old, do_unlink=True)
+            bpy.data.curves.remove(cu)
+        cu = bpy.data.curves.new(nm, 'CURVE')
+        cu.dimensions = '3D'
+        sp = cu.splines.new('POLY')
+        pts = outl[v]
+        sp.points.add(len(pts) - 1)
+        span = max(mx - mn)
+        for p, (a, b) in zip(sp.points, pts):
+            if v == "front":
+                co = (a, mx.y + span * 0.5, b)
+            elif v == "side":
+                co = (mx.x + span * 0.5, a, b)
+            else:
+                co = (a, b, mn.z - span * 0.05)
+            p.co = (*co, 1.0)
+        sp.use_cyclic_u = True
+        ob = _tag_guide(bpy.data.objects.new(nm, cu))
+        coll.objects.link(ob)
+        created.append(nm)
+
+    bpy.context.view_layer.update()
+    sheet = blueprint_sheet(run_id)
+    _write_journal(f"- save_plan: {len(names)} parts, traits {list(plan['identity_traits'])}")
+    return {"ok": True, "plan": _p(path), "guides": created, "blueprint_sheet": sheet["path"], "warnings": warnings}
+
+
+def _target_mask(run_id, plan, view, grid):
+    """The target silhouette for a view: an imported reference if present, else the blueprint outline."""
+    meta = os.path.join(_ref_dir(run_id), f"{view}.json")
+    if os.path.exists(meta):
+        with open(meta, encoding="utf-8") as fh:
+            m = json.load(fh)
+        mask = np.load(m["mask_npy"])
+        hs, vs = grid.centers()
+        H, V = np.meshgrid(hs, vs)
+        sgn = -1.0 if m.get("flip") else 1.0
+        cols = np.floor(m["cx_px"] + sgn * (H - m["h_center_m"]) / m["m_per_px"]).astype(int)
+        rows = np.floor(m["bottom_px"] + (V - m["v_min_m"]) / m["m_per_px"]).astype(int)
+        ok = (cols >= 0) & (cols < mask.shape[1]) & (rows >= 0) & (rows < mask.shape[0])
+        out = np.zeros(H.shape, dtype=bool)
+        out[ok] = mask[rows[ok], cols[ok]]
+        return out, "reference"
+    pts = plan.get("outlines", {}).get(view)
+    if not pts:
+        return None, None
+    return _raster_polygon(_outline_to_hv(view, pts), grid), "blueprint"
+
+
+def blueprint_sheet(run_id, res=420):
+    """Black-on-white front and side blueprint silhouettes side by side, at the same scale (for the critic)."""
+    plan = _load_plan(run_id)
+    mn, mx = _plan_bbox(plan)
+    panels = []
+    span = 0
+    for v in ("front", "side"):
+        h0, h1, v0, v1 = _project_extent(v, mn, mx)
+        span = max(span, h1 - h0, v1 - v0)
+    for v in ("front", "side"):
+        h0, h1, v0, v1 = _project_extent(v, mn, mx)
+        hc, vc = (h0 + h1) / 2, (v0 + v1) / 2
+        g = _Grid(hc - span / 2, hc + span / 2, vc - span / 2, vc + span / 2, res=res, margin=0.08)
+        m = _raster_polygon(_outline_to_hv(v, plan["outlines"][v]), g)
+        panels.append(m)
+    hmax = max(p.shape[0] for p in panels)
+    gap = np.zeros((hmax, 12), dtype=bool)
+    def fit(p):
+        out = np.zeros((hmax, p.shape[1]), dtype=bool)
+        out[:p.shape[0]] = p
+        return out
+    sheet = np.concatenate([fit(panels[0]), gap, fit(panels[1])], axis=1)
+    sep = np.zeros_like(sheet)
+    sep[:, panels[0].shape[1] + 5:panels[0].shape[1] + 7] = True
+    path = os.path.join(_ref_dir(run_id), "blueprint_sheet.png")
+    _save_mask_png(path, [(sheet, (0.0, 0.0, 0.0)), (sep, (0.75, 0.75, 0.75))])
+    return {"path": _p(path), "layout": "left: front (from -Y), right: side (from -X, face on the right)"}
+
+
+# --------------------------------------------------------------------------
+# reference images (generated by an image model, placed at real scale)
+# --------------------------------------------------------------------------
+
+def _largest_component(mask):
+    h, w = mask.shape
+    seen = np.zeros_like(mask)
+    best = None
+    best_n = 0
+    flat = mask.ravel()
+    ys, xs = np.nonzero(mask)
+    for sy, sx in zip(ys, xs):
+        if seen[sy, sx]:
+            continue
+        comp = []
+        dq = deque([(sy, sx)])
+        seen[sy, sx] = True
+        while dq:
+            y, x = dq.popleft()
+            comp.append(y * w + x)
+            for ny, nx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    dq.append((ny, nx))
+        if len(comp) > best_n:
+            best_n, best = len(comp), comp
+    out = np.zeros(h * w, dtype=bool)
+    if best:
+        out[np.array(best)] = True
+    return out.reshape(h, w), int(best_n)
+
+
+def _fill_small_holes(mask, max_frac=0.004):
+    inv = ~mask
+    h, w = mask.shape
+    seen = np.zeros_like(mask)
+    limit = max(4, int(mask.sum() * max_frac))
+    filled = mask.copy()
+    ys, xs = np.nonzero(inv)
+    for sy, sx in zip(ys, xs):
+        if seen[sy, sx]:
+            continue
+        comp = []
+        border = False
+        dq = deque([(sy, sx)])
+        seen[sy, sx] = True
+        while dq:
+            y, x = dq.popleft()
+            comp.append((y, x))
+            if y in (0, h - 1) or x in (0, w - 1):
+                border = True
+            for ny, nx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= ny < h and 0 <= nx < w and inv[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    dq.append((ny, nx))
+        if not border and len(comp) <= limit:
+            for y, x in comp:
+                filled[y, x] = True
+    return filled
+
+
+def _image_mask(px, threshold=0.15):
+    rgb = px[:, :, :3]
+    a = px[:, :, 3]
+    if a.min() < 0.5 and a.max() > 0.5:
+        return a > 0.5, "alpha"
+    border = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]])
+    bg = np.median(border, axis=0)
+    dist = np.abs(rgb - bg).max(axis=2)
+    return dist > threshold, "background_distance"
+
+
+def _components(mask):
+    """All 4-connected components of a boolean mask, as arrays of flat indices."""
+    h, w = mask.shape
+    seen = np.zeros_like(mask)
+    comps = []
+    ys, xs = np.nonzero(mask)
+    for sy, sx in zip(ys, xs):
+        if seen[sy, sx]:
+            continue
+        comp = []
+        dq = deque([(sy, sx)])
+        seen[sy, sx] = True
+        while dq:
+            y, x = dq.popleft()
+            comp.append(y * w + x)
+            for ny, nx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    dq.append((ny, nx))
+        comps.append(np.array(comp))
+    return comps
+
+
+def reference_split(run_id, image_path, min_share=0.01, threshold=0.15, margin=0.08):
+    """Split a reference sheet with several views side by side (front | side | back) into one image per view.
+
+    Finds the separate figures on a plain background, groups pieces that share a
+    column range (a hat, a held prop), and saves each figure, left to right, as
+    its own PNG with a margin. Look at the crops and decide which is the front
+    and which the side, then pass each to reference_import. A figure the
+    background check could not separate comes back as one crop: then crop by hand.
+    """
+    px, step, (W, H) = _load_rgba(image_path, max_side=900)
+    raw, method = _image_mask(px, threshold)
+    comps = _components(raw)
+    if not comps:
+        return {"ok": False, "issues": ["no figure found against the background"]}
+    big = max(len(c) for c in comps)
+    h, w = raw.shape
+    boxes = []
+    for c in comps:
+        if len(c) < min_share * big:
+            continue
+        ys, xs = c // w, c % w
+        boxes.append([int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max()), len(c)])
+    boxes.sort(key=lambda b: b[0])
+    groups = []
+    for b in boxes:
+        if groups and b[0] <= groups[-1][1]:
+            g = groups[-1]
+            g[0], g[1] = min(g[0], b[0]), max(g[1], b[1])
+            g[2], g[3] = min(g[2], b[2]), max(g[3], b[3])
+            g[4] += b[4]
+        else:
+            groups.append(list(b))
+    full, _, _ = _load_rgba(image_path)
+    rdir = _ref_dir(run_id)
+    stem = os.path.splitext(os.path.basename(image_path))[0]
+    out = []
+    for i, (x0, x1, y0, y1, n) in enumerate(groups):
+        X0, X1, Y0, Y1 = x0 * step, min(W - 1, (x1 + 1) * step), y0 * step, min(H - 1, (y1 + 1) * step)
+        mw, mh = int((X1 - X0) * margin) + 4, int((Y1 - Y0) * margin) + 4
+        X0, X1 = max(0, X0 - mw), min(W, X1 + mw)
+        Y0, Y1 = max(0, Y0 - mh), min(H, Y1 + mh)
+        crop = full[Y0:Y1, X0:X1].copy()
+        path = os.path.join(rdir, f"{stem}_view{i + 1}.png")
+        _save_rgba(path, crop)
+        out.append({"path": _p(path), "position": f"{i + 1} of {len(groups)} from the left",
+                    "aspect_w_over_h": round((x1 - x0 + 1) / (y1 - y0 + 1), 3), "height_px": (y1 - y0 + 1) * step})
+    issues = []
+    if len(out) == 1:
+        issues.append("only one figure found: the image is a single view, or the views touch")
+    _write_journal(f"- reference_split({os.path.basename(image_path)}) -> {len(out)} view(s)")
+    return {"ok": True, "views": out, "issues": issues, "method": method}
+
+
+def photo_sheet(run_id, paths, label="research_photos", cell=256, cols=4):
+    """Candidate photos side by side, each scaled into a cell, for picking the clearest views cheaply.
+
+    Order is left to right, top to bottom, the same order as paths; the result lists which
+    file sits at which position. One sheet of 12 photos costs about as much to look at as
+    two single photos.
+    """
+    panels = []
+    for pth in paths:
+        px, _, _ = _load_rgba(pth)
+        a = px[:, :, 3:4]
+        px[:, :, :3] = px[:, :, :3] * a + (1 - a)
+        px[:, :, 3] = 1
+        h, w = px.shape[:2]
+        sc = min(cell / w, cell / h)
+        nw, nh = max(1, int(w * sc)), max(1, int(h * sc))
+        yi = np.minimum((np.arange(nh) / sc).astype(int), h - 1)
+        xi = np.minimum((np.arange(nw) / sc).astype(int), w - 1)
+        small = px[yi][:, xi]
+        tile = np.ones((cell, cell, 4), dtype=np.float32)
+        tile[:, :, :3] = 0.92
+        y0, x0 = (cell - nh) // 2, (cell - nw) // 2
+        tile[y0:y0 + nh, x0:x0 + nw] = small
+        panels.append(tile)
+    cols = max(1, min(cols, len(panels)))
+    rows = (len(panels) + cols - 1) // cols
+    gap = 6
+    H, W = rows * cell + (rows - 1) * gap, cols * cell + (cols - 1) * gap
+    sheet = np.ones((H, W, 4), dtype=np.float32)
+    for i, t in enumerate(panels):
+        r, c = divmod(i, cols)
+        top = H - r * (cell + gap) - cell
+        sheet[top:top + cell, c * (cell + gap):c * (cell + gap) + cell] = t
+    out = os.path.join(_bf().run_dir(run_id, "research"), f"{label}.png")
+    _save_rgba(out, sheet)
+    return {"path": _p(out), "positions": [{"position": i + 1, "file": _p(pth)} for i, pth in enumerate(paths)],
+            "layout": f"{cols} per row, numbered left to right, top to bottom, starting at 1"}
+
+
+def reference_import(run_id, view, image_path, flip=False, threshold=0.15):
+    """Turn a generated reference image into a scaled guide and a target silhouette.
+
+    view: "front" or "side". The subject is scaled so its height matches the
+    plan; the image is placed as an image empty behind the model, visible only
+    in that orthographic view. flip mirrors it (use when the subject faces the
+    wrong way). Returns the mask stats and how its proportions compare with the
+    plan. The mask is saved for silhouette_match and the critic.
+    """
+    if view not in ("front", "side"):
+        raise ValueError("view must be front or side")
+    plan = _load_plan(run_id)
+    px, step, (W0, H0) = _load_rgba(image_path, max_side=640)
+    raw, method = _image_mask(px, threshold)
+    comp, n = _largest_component(raw)
+    mask = _fill_small_holes(comp)
+    h, w = mask.shape
+    bb = _bbox_mask(mask)
+    issues = []
+    if bb is None or n < 0.002 * h * w:
+        return {"ok": False, "issues": ["no subject found against the background"], "view": view}
+    x0, x1, y0, y1 = bb
+    if x0 == 0 or y0 == 0 or x1 == w - 1 or y1 == h - 1:
+        issues.append("subject touches the image border (cropped): regenerate with more margin")
+    fill = float(mask.sum() / ((x1 - x0 + 1) * (y1 - y0 + 1)))
+    if fill < 0.15:
+        issues.append(f"subject fills only {fill:.0%} of its box: probably noise or a line drawing")
+    if mask.sum() > 0.85 * h * w:
+        issues.append("mask covers almost the whole image: background not separable")
+
+    mn, mx = _plan_bbox(plan)
+    h0, h1, v0, v1 = _project_extent(view, mn, mx)
+    bh = y1 - y0 + 1
+    mpp = (v1 - v0) / bh
+    cx = (x0 + x1 + 1) / 2
+    width_m = (x1 - x0 + 1) * mpp
+    want = h1 - h0
+    width_err = (width_m - want) / want if want else 0.0
+
+    rdir = _ref_dir(run_id)
+    npy = os.path.join(rdir, f"{view}_mask.npy")
+    np.save(npy, mask)
+    mpng = os.path.join(rdir, f"{view}_mask.png")
+    _save_mask_png(mpng, [(mask, (0.0, 0.0, 0.0))])
+    meta = {"view": view, "image": _p(image_path), "mask_npy": _p(npy), "mask_png": _p(mpng), "flip": bool(flip),
+            "m_per_px": mpp, "cx_px": cx, "bottom_px": y0, "h_center_m": (h0 + h1) / 2, "v_min_m": v0,
+            "mask_size_px": [w, h], "downsample": step, "method": method,
+            "width_m_at_plan_height": round(width_m, 4), "plan_width_m": round(want, 4),
+            "width_error": round(width_err, 4), "fill": round(fill, 3), "issues": issues}
+    with open(os.path.join(rdir, f"{view}.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+
+    # image empty, behind the model, aligned to the view
+    coll = _guides()
+    nm = f"BF_Reference_{view}"
+    old = bpy.data.objects.get(nm)
+    if old is not None:
+        bpy.data.objects.remove(old, do_unlink=True)
+    img = bpy.data.images.load(image_path, check_existing=True)
+    emp = _tag_guide(bpy.data.objects.new(nm, None))
+    emp.empty_display_type = 'IMAGE'
+    emp.data = img
+    full_w, full_h = W0, H0
+    mpp_full = mpp / step
+    emp.empty_display_size = max(full_w, full_h) * mpp_full
+    u = (cx * step) / full_w
+    vfrac = (y0 * step) / full_h
+    if flip:
+        emp.scale = (-1.0, 1.0, 1.0)  # mirrors around the anchor column, so the offset stays
+    emp.empty_image_offset = (-u, -vfrac)
+    emp.empty_image_depth = 'BACK'
+    emp.show_empty_image_only_axis_aligned = True
+    emp.use_empty_image_alpha = True
+    emp.color[3] = 0.5
+    right, up, look = _view_axes(view)
+    rot = _bf().VIEWS[VIEW_KEYS[view]]
+    span = max(mx - mn)
+    anchor = right * ((h0 + h1) / 2) + up * v0
+    emp.location = anchor + look * span
+    emp.rotation_euler = rot
+    coll.objects.link(emp)
+
+    if abs(width_err) > 0.15:
+        issues.append(f"at the plan's height the reference is {width_err:+.0%} off the plan's "
+                      f"{'width' if view == 'front' else 'depth'}")
+    meta["issues"] = issues
+    with open(os.path.join(rdir, f"{view}.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+    bpy.context.view_layer.update()
+    _write_journal(f"- reference_import({view}, flip={flip}) width_error {width_err:+.1%}, issues {len(issues)}")
+    return {"ok": not issues, "view": view, "mask_png": _p(mpng), "guide": nm, "width_error": round(width_err, 4),
+            "fill": round(fill, 3), "issues": issues}
+
+
+def reference_consistency(run_id, tolerance=0.15):
+    """Do the imported references agree with the plan and with each other?
+
+    Both views are scaled to the plan's height, so a front width or side depth
+    that is off by more than ``tolerance`` means the image model drew different
+    proportions than the plan: regenerate, or fall back to the blueprint.
+    """
+    rdir = _ref_dir(run_id)
+    views = {}
+    issues = []
+    for v in ("front", "side"):
+        p = os.path.join(rdir, f"{v}.json")
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as fh:
+                views[v] = json.load(fh)
+    if not views:
+        return {"ok": False, "issues": ["no references imported"], "views": {}}
+    for v, m in views.items():
+        for i in m.get("issues", []):
+            issues.append(f"{v}: {i}")
+        if abs(m["width_error"]) > tolerance and not any("off the plan" in i for i in m.get("issues", [])):
+            issues.append(f"{v}: width error {m['width_error']:+.0%} exceeds {tolerance:.0%}")
+    if "front" in views and "side" in views:
+        a, b = views["front"]["width_error"], views["side"]["width_error"]
+        if abs(a - b) > tolerance:
+            issues.append(f"front and side disagree on proportions ({a:+.0%} vs {b:+.0%} against the plan)")
+    plan = _load_plan(run_id)
+    sugg = dict(plan["dimensions_m"])
+    if "front" in views:
+        sugg["width"] = views["front"]["width_m_at_plan_height"]
+    if "side" in views:
+        sugg["depth"] = views["side"]["width_m_at_plan_height"]
+    return {"ok": not issues, "issues": issues,
+            "views": {v: {"width_error": m["width_error"], "fill": m["fill"], "mask_png": m["mask_png"]}
+                      for v, m in views.items()},
+            "missing": [v for v in ("front", "side") if v not in views],
+            "suggested_dimensions_m": sugg,
+            "note": "with the user's own images, adopt suggested_dimensions_m in the plan and re-import"}
+
+
+def reference_clear(run_id, view):
+    """Forget an imported reference for a view, so the blueprint becomes the target again."""
+    rdir = _ref_dir(run_id)
+    for suffix in (".json", "_mask.npy", "_mask.png"):
+        p = os.path.join(rdir, f"{view}{suffix}")
+        if os.path.exists(p):
+            os.remove(p)
+    ob = bpy.data.objects.get(f"BF_Reference_{view}")
+    if ob is not None:
+        bpy.data.objects.remove(ob, do_unlink=True)
+    return {"cleared": view}
+
+
+def remove_guides():
+    """Remove blueprint curves, reference empties and the BF_Guides collection (end of the modeling stage)."""
+    removed = []
+    for ob in list(bpy.data.objects):
+        if ob.get(GUIDE_TAG):
+            data = ob.data
+            removed.append(ob.name)
+            bpy.data.objects.remove(ob, do_unlink=True)
+            if isinstance(data, bpy.types.Curve) and data.users == 0:
+                bpy.data.curves.remove(data)
+            elif isinstance(data, bpy.types.Image) and data.users == 0:
+                bpy.data.images.remove(data)
+    coll = bpy.data.collections.get(GUIDES)
+    if coll is not None and not coll.objects:
+        bpy.data.collections.remove(coll)
+    return {"removed": removed}
+
+
+# --------------------------------------------------------------------------
+# silhouette matching (the blockout gate and the review)
+# --------------------------------------------------------------------------
+
+def silhouette_match(run_id, names, label="match", views=("front", "side"), res=320):
+    """Compare the model's exact silhouette with the target (reference, else blueprint) per view.
+
+    iou: in metres, so position and scale count. shape_iou: both silhouettes
+    scaled to the same height, so only the shape counts. mirrored_shape_iou:
+    the same with the target mirrored; much higher than shape_iou means the
+    reference faces the wrong way (re-import with flip=True).
+    Saves a diff image per view: grey = both, red = only the model, blue = only the target.
+    """
+    plan = _load_plan(run_id)
+    bf = _bf()
+    objs = bf._objects(names)
+    pmn, pmx = _plan_bbox(plan)
+    out = {}
+    rdir = bf.run_dir(run_id, "review")
+    for v in views:
+        tris = _mesh_tris_2d(objs, v)
+        if len(tris) == 0:
+            out[v] = {"error": "no geometry"}
+            continue
+        h0, h1, v0, v1 = _project_extent(v, pmn, pmx)
+        h0 = min(h0, float(tris[:, :, 0].min()))
+        h1 = max(h1, float(tris[:, :, 0].max()))
+        v0 = min(v0, float(tris[:, :, 1].min()))
+        v1 = max(v1, float(tris[:, :, 1].max()))
+        g = _Grid(h0, h1, v0, v1, res=res)
+        model = _raster_tris(tris, g)
+        target, source = _target_mask(run_id, plan, v, g)
+        if target is None:
+            out[v] = {"error": f"no target for {v}"}
+            continue
+        iou = _iou(model, target)
+        s_iou = _shape_iou(model, target)
+        m_iou = _shape_iou(model, target[:, ::-1])
+        mb, tb = _bbox_mask(model), _bbox_mask(target)
+        def ext(bb):
+            return [round((bb[1] - bb[0] + 1) * g.px, 4), round((bb[3] - bb[2] + 1) * g.px, 4)] if bb else None
+        diff = os.path.join(rdir, f"{label}_{v}.png")
+        _save_mask_png(diff, [(model & target, (0.55, 0.55, 0.55)), (model & ~target, (0.85, 0.1, 0.1)),
+                              (target & ~model, (0.15, 0.35, 0.95))])
+        rec = {"source": source, "iou": round(iou, 3), "shape_iou": round(s_iou, 3),
+               "mirrored_shape_iou": round(m_iou, 3), "model_extent_m": ext(mb), "target_extent_m": ext(tb),
+               "only_model_pct": round(float((model & ~target).sum() / max(target.sum(), 1) * 100), 1),
+               "only_target_pct": round(float((target & ~model).sum() / max(target.sum(), 1) * 100), 1),
+               "diff_png": _p(diff)}
+        if m_iou > s_iou + 0.05:
+            rec["warning"] = "target matches better mirrored: the reference likely faces the wrong way"
+        out[v] = rec
+    path = os.path.join(rdir, f"{label}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=2)
+    _write_journal(f"- silhouette_match({label}): " + ", ".join(
+        f"{v} iou {r.get('iou')} shape {r.get('shape_iou')}" for v, r in out.items()))
+    return {"views": out, "json": _p(path)}
+
+
+# --------------------------------------------------------------------------
+# part match: are the planned parts there, in the right number, place and size?
+# --------------------------------------------------------------------------
+
+def _part_geometry(objs, part):
+    """World-space vertices and connected pieces of one part: its vertex group, else objects named after it."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    pts, pieces = [], 0
+    for ob in objs:
+        vg = ob.vertex_groups.get(part)
+        coll = bpy.data.collections.get(part)
+        by_name = (ob.name == part or ob.name.endswith("_" + part) or ob.name.startswith(part + "_")
+                   or (coll is not None and ob.name in coll.all_objects))
+        if vg is None and not by_name:
+            continue
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        try:
+            bm = bmesh.new()
+            bm.from_mesh(me)
+        finally:
+            ev.to_mesh_clear()
+        bm.transform(ev.matrix_world)
+        dl = bm.verts.layers.deform.active
+        if vg is not None and dl is not None:
+            keep = {v.index for v in bm.verts if v[dl].get(vg.index, 0.0) >= 0.5}
+        elif by_name:
+            keep = {v.index for v in bm.verts}
+        else:
+            keep = set()
+        if keep:
+            # Count pieces over vertices that belong to this part only: joint vertices shared with
+            # another part (where a leg meets the seat) must not glue separate instances together.
+            others = {g.index for g in ob.vertex_groups if g.name != part and g.name != ob.name}
+            bm.verts.ensure_lookup_table()
+            if vg is not None and dl is not None and others:
+                own = {i for i in keep
+                       if not any(bm.verts[i][dl].get(o, 0.0) >= 0.5 for o in others)}
+            else:
+                own = set(keep)
+            if not own:
+                own = set(keep)
+            seen = set()
+            for v0 in own:
+                if v0 in seen:
+                    continue
+                pieces += 1
+                stack = [v0]
+                seen.add(v0)
+                while stack:
+                    vi = stack.pop()
+                    for e in bm.verts[vi].link_edges:
+                        o = e.other_vert(bm.verts[vi]).index
+                        if o in own and o not in seen:
+                            seen.add(o)
+                            stack.append(o)
+            pts += [v.co.copy() for v in bm.verts if v.index in keep]
+        bm.free()
+    return pts, pieces
+
+
+def part_match(run_id, names, label="parts", size_tol=0.15):
+    """Compare every planned part with the model: present, count, position and size per axis.
+
+    status per part: ok | missing | count | size | offset. size: an axis is more than size_tol
+    off the planned size. offset: the centre is more than size_tol x the part's largest planned
+    size away. Parts the plan does not list are reported as unplanned (informational).
+    Saves <review_dir>/<label>.json.
+    """
+    plan = _load_plan(run_id)
+    bf = _bf()
+    objs = bf._objects(names)
+    rows, issues = [], 0
+    planned = set()
+    for p in plan["parts"]:
+        planned.add(p["name"])
+        bb = p.get("bbox_m")
+        if not bb:
+            continue
+        want_mn, want_mx = Vector(bb[0]), Vector(bb[1])
+        want_size = want_mx - want_mn
+        want_c = (want_mn + want_mx) / 2
+        pts, pieces = _part_geometry(objs, p["name"])
+        row = {"part": p["name"], "planned_size_m": _vec(want_size), "planned_center_m": _vec(want_c),
+               "count_planned": p.get("count", 1)}
+        if not pts:
+            row["status"] = "missing"
+            rows.append(row)
+            issues += 1
+            continue
+        mn = Vector((min(v.x for v in pts), min(v.y for v in pts), min(v.z for v in pts)))
+        mx = Vector((max(v.x for v in pts), max(v.y for v in pts), max(v.z for v in pts)))
+        size, c = mx - mn, (mn + mx) / 2
+        ratios = [round(size[k] / want_size[k], 3) if want_size[k] > 1e-6 else None for k in range(3)]
+        off = (c - want_c).length
+        row.update({"size_m": _vec(size), "center_m": _vec(c), "size_ratio_xyz": ratios,
+                    "center_offset_m": round(off, 4), "count_found": pieces})
+        problems = []
+        if (p.get("count", 1) != pieces and p.get("count_check", True)
+                and p.get("kind") not in ("scatter", "vegetation", "terrain", "rock")):
+            problems.append("count")  # scattered elements are counted as instances by scene_checks
+        if any(r is not None and abs(r - 1) > size_tol for r in ratios):
+            problems.append("size")
+        if off > size_tol * max(want_size):
+            problems.append("offset")
+        row["status"] = ",".join(problems) or "ok"
+        issues += bool(problems)
+        rows.append(row)
+    unplanned = sorted({g.name for ob in objs for g in ob.vertex_groups} - planned - {ob.name for ob in objs})
+    out = {"parts": rows, "issues": issues, "unplanned_parts": unplanned,
+           "allow_floating": [p["name"] for p in plan["parts"] if p.get("floating")]}
+    path = os.path.join(bf.run_dir(run_id, "review"), f"{label}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=1)
+    out["json"] = _p(path)
+    _write_journal(f"- part_match({label}): {issues} part issue(s) of {len(rows)}")
+    return out
+
+
+def geometry_checks(run_id, names, label="geo"):
+    """part_match plus connectivity in one call, compact: what a gate or review needs."""
+    pm = part_match(run_id, names, label=f"{label}_parts")
+    plan = _load_plan(run_id)
+    conn = _bf().connectivity_report(names, allow_floating=[p["name"] for p in plan["parts"] if p.get("floating")])
+    bad_parts = [{k: r[k] for k in r if k in ("part", "status", "size_ratio_xyz", "center_offset_m",
+                                                  "count_found", "count_planned")}
+                 for r in pm["parts"] if r["status"] != "ok"]
+    return {"part_issues": bad_parts, "unplanned_parts": pm["unplanned_parts"], "parts_json": pm["json"],
+            "floating": [f for f in conn.get("floating", []) if not f["allowed"]],
+            "grounded": conn.get("grounded"), "pieces": conn.get("pieces")}
+
+
+# --------------------------------------------------------------------------
+# scene mode: environments with several elements and a camera
+# --------------------------------------------------------------------------
+
+ELEMENT_KINDS = ("terrain", "structure", "prop", "vegetation", "scatter", "water", "rock", "other")
+
+
+def _save_scene_plan(run_id, plan):
+    """Validate a scene plan (kind "scene").
+
+    plan = {
+      "kind": "scene", "subject": "evil castle on a crag", "style": "dark fantasy", "mood": "...",
+      "dimensions_m": {"width": x, "depth": y, "height": z},   # whole scene extent
+      "bbox_m": [[xmin, ymin, zmin], [xmax, ymax, zmax]] (optional; default: centred, ground at z = 0),
+      "camera": {"location": [x, y, z], "look_at": [x, y, z], "lens_mm": 35, "resolution": [1920, 1080]},
+      "elements": [
+        {"name": "terrain", "kind": "terrain", "bbox_m": [[...], [...]], "technique": "geometry_nodes"},
+        {"name": "castle", "kind": "structure", "hero": true, "bbox_m": [...], "technique": "box",
+         "parts": [{"name": "keep", "bbox_m": [...]}, {"name": "tower", "bbox_m": [...], "count": 4}]},
+        {"name": "trees", "kind": "scatter", "bbox_m": [...], "count": 200, "grounded": true}],
+      "identity_traits": {"jagged towers": ["tower"], "sits on a crag": ["castle", "terrain"]},
+      "reference_notes": "..."}
+    Every element and part needs a bbox_m. Name objects after the element (castle, castle_keep)
+    or put them in a collection with the element's name. Elements stand on the terrain unless
+    "grounded": false (sky, a floating island).
+    """
+    errors, warnings = [], []
+    for k in ("subject", "dimensions_m", "camera", "elements", "identity_traits", "mood"):
+        if k not in plan:
+            errors.append(f"missing '{k}'")
+    d = plan.get("dimensions_m", {})
+    for k in ("width", "depth", "height"):
+        if not isinstance(d.get(k), (int, float)) or d.get(k, 0) <= 0:
+            errors.append(f"dimensions_m.{k} must be a positive number")
+    cam = plan.get("camera", {})
+    for k in ("location", "look_at"):
+        if len(cam.get(k, [])) != 3:
+            errors.append(f"camera.{k} needs [x, y, z]")
+    flat, names, heroes = [], set(), 0
+    for e in plan.get("elements", []):
+        if "name" not in e:
+            errors.append("every element needs a name")
+            continue
+        if e.get("kind") not in ELEMENT_KINDS:
+            errors.append(f"element {e['name']}: kind must be one of {ELEMENT_KINDS}")
+        heroes += bool(e.get("hero"))
+        items = [dict(e)] + [dict(pp, element=e["name"]) for pp in e.get("parts", [])]
+        for it in items:
+            bb = it.get("bbox_m")
+            if (not isinstance(bb, list) or len(bb) != 2 or any(len(c) != 3 for c in bb)
+                    or any(bb[0][k] >= bb[1][k] for k in range(3))):
+                errors.append(f"{it.get('name')}: needs bbox_m [[min x,y,z],[max x,y,z]] with min < max")
+            names.add(it.get("name"))
+            flat.append({"name": it.get("name"), "technique": it.get("technique", "other"), "bbox_m": bb,
+                         "count": it.get("count", 1), "floating": not it.get("grounded", True),
+                         "element": it.get("element", it.get("name")), "kind": e.get("kind"),
+                         "count_check": not (it is items[0] and e.get("parts"))})
+    if heroes != 1:
+        errors.append(f"mark exactly one element as hero (found {heroes})")
+    if not any(e.get("kind") == "terrain" for e in plan.get("elements", [])):
+        warnings.append("no terrain element: grounding checks will measure against z = 0")
+    for trait, owners in plan.get("identity_traits", {}).items():
+        for o in owners:
+            if o not in names:
+                errors.append(f"identity trait '{trait}' names unknown element or part '{o}'")
+    if errors:
+        return {"ok": False, "errors": errors}
+    plan = dict(plan, parts=flat)
+    path = _plan_path(run_id)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, indent=2)
+    cam_name = plan_camera(run_id)["camera"]
+    _write_journal(f"- save_plan (scene): {len(plan['elements'])} elements, hero "
+                   f"{next(e['name'] for e in plan['elements'] if e.get('hero'))}")
+    return {"ok": True, "plan": _p(path), "kind": "scene", "plan_camera": cam_name, "warnings": warnings,
+            "next": "build blocks for every element, then layout_sheet + scene_checks"}
+
+
+def plan_camera(run_id, name="BF_PlanCamera", guide=True):
+    """Create or update a camera from the plan's camera spec.
+
+    The guide camera (default) is removed with the other guides. The lighter calls
+    plan_camera(run_id, name="Shot_Camera", guide=False) to start the real shot from it.
+    """
+    plan = _load_plan(run_id)
+    cs = plan["camera"]
+    ob = bpy.data.objects.get(name)
+    if ob is None or ob.type != 'CAMERA':
+        data = bpy.data.cameras.new(name)
+        ob = bpy.data.objects.new(name, data)
+        (_guides() if guide else bpy.context.scene.collection).objects.link(ob)
+    ob.data.lens = cs.get("lens_mm", 35)
+    ob.data.clip_end = max(1000.0, 4 * max(plan["dimensions_m"].values()))
+    loc, at = Vector(cs["location"]), Vector(cs["look_at"])
+    ob.location = loc
+    ob.rotation_euler = (at - loc).to_track_quat('-Z', 'Y').to_euler()
+    if guide:
+        ob[GUIDE_TAG] = True
+    bpy.context.view_layer.update()
+    return {"camera": ob.name, "location": _vec(loc), "look_at": _vec(at), "lens_mm": ob.data.lens}
+
+
+def _hero(plan):
+    return next(e for e in plan["elements"] if e.get("hero"))
+
+
+def camera_check(run_id, camera=None):
+    """Where does the hero sit in the plan camera's frame? (fraction of frame, centre, cropped)."""
+    from bpy_extras.object_utils import world_to_camera_view
+    plan = _load_plan(run_id)
+    cam = bpy.data.objects.get(camera or "BF_PlanCamera") or bpy.data.objects.get(plan_camera(run_id)["camera"])
+    sc = bpy.context.scene
+    res = plan["camera"].get("resolution", [1920, 1080])
+    saved = (sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage)
+    try:
+        sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = res[0], res[1], 100
+        hero = _hero(plan)
+        objs = [o for o in sc.objects if o.type == 'MESH' and _belongs(o, hero["name"])]
+        pts = []
+        if objs:
+            dg = bpy.context.evaluated_depsgraph_get()
+            for o in objs:
+                ev = o.evaluated_get(dg)
+                pts += [ev.matrix_world @ Vector(c) for c in ev.bound_box]
+            src = "geometry"
+        else:
+            bb = hero["bbox_m"]
+            pts = [Vector((x, y, z)) for x in (bb[0][0], bb[1][0]) for y in (bb[0][1], bb[1][1])
+                   for z in (bb[0][2], bb[1][2])]
+            src = "planned box"
+        uv = [world_to_camera_view(sc, cam, p) for p in pts]
+        behind = all(c.z <= 0 for c in uv)
+        xs = [c.x for c in uv if c.z > 0]
+        ys = [c.y for c in uv if c.z > 0]
+        if behind or not xs:
+            return {"hero": hero["name"], "visible": False, "source": src}
+        x0, x1, y0, y1 = max(0, min(xs)), min(1, max(xs)), max(0, min(ys)), min(1, max(ys))
+        return {"hero": hero["name"], "source": src, "visible": x1 > x0 and y1 > y0,
+                "frame_fraction": round(max(0.0, (x1 - x0)) * max(0.0, (y1 - y0)), 3),
+                "center": [round((x0 + x1) / 2, 3), round((y0 + y1) / 2, 3)],
+                "cropped": min(xs) < 0 or max(xs) > 1 or min(ys) < 0 or max(ys) > 1,
+                "height_fraction": round(y1 - y0, 3)}
+    finally:
+        sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = saved
+
+
+def _belongs(ob, element):
+    coll = bpy.data.collections.get(element)
+    return (ob.name == element or ob.name.startswith(element + "_") or ob.name.endswith("_" + element)
+            or (coll is not None and ob.name in coll.all_objects) or ob.vertex_groups.get(element) is not None)
+
+
+def scene_checks(run_id, label="scene", tol=None):
+    """Scene-mode checks: every element and part present and sized (part_match), elements standing
+    on the terrain, scatter instance counts, and the hero's place in the camera frame."""
+    from mathutils.bvhtree import BVHTree
+    plan = _load_plan(run_id)
+    sc = bpy.context.scene
+    meshes = [o for o in sc.objects if o.type == 'MESH' and not o.get(GUIDE_TAG) and not o.get("bf_review_temp")]
+    pm = part_match(run_id, [o.name for o in meshes], label=f"{label}_elements")
+    dg = bpy.context.evaluated_depsgraph_get()
+    terr = [o for o in meshes if any(_belongs(o, e["name"]) for e in plan["elements"] if e["kind"] == "terrain")]
+    bvhs = []
+    for o in terr:
+        ev = o.evaluated_get(dg)
+        me = ev.to_mesh()
+        try:
+            bm = bmesh.new()
+            bm.from_mesh(me)
+            bm.transform(ev.matrix_world)
+            bvhs.append(BVHTree.FromBMesh(bm))
+            bm.free()
+        finally:
+            ev.to_mesh_clear()
+    span = max(plan["dimensions_m"].values())
+    tol = tol or max(0.02, span * 0.0015)
+    grounding = []
+    for e in plan["elements"]:
+        if e["kind"] in ("terrain", "water") or not e.get("grounded", True):
+            continue
+        objs = [o for o in meshes if _belongs(o, e["name"])]
+        for o in objs:
+          ev = o.evaluated_get(dg)
+          me = ev.to_mesh()
+          try:
+              pts = [ev.matrix_world @ v.co for v in me.vertices]
+          finally:
+              ev.to_mesh_clear()
+          if not pts:
+              continue
+          pts.sort(key=lambda v: v.z)
+          low = pts[:max(8, len(pts) // 50)][:200]
+          gaps, off = [], 0
+          for v in low:
+              best = None
+              if bvhs:
+                  for b in bvhs:
+                      hit = b.ray_cast(v + Vector((0, 0, tol)), Vector((0, 0, -1)), span)
+                      if hit[0] is not None:
+                          g = hit[3] - tol
+                          best = g if best is None else min(best, g)
+                  if best is None:  # maybe below the surface: look up
+                      for b in bvhs:
+                          hit = b.ray_cast(v, Vector((0, 0, 1)), span)
+                          if hit[0] is not None:
+                              best = -hit[3]
+              else:
+                  best = v.z
+              if best is None:
+                  off += 1
+              else:
+                  gaps.append(best)
+          g = min(gaps) if gaps else None
+          status = "off_terrain" if g is None else ("floating" if g > tol else ("sunk" if g < -0.25 * span else "ok"))
+          grounding.append({"element": e["name"], "object": o.name, "gap_m": None if g is None else round(g, 3),
+                            "status": status, "samples_off_terrain": off})
+    instances = {}
+    for inst in dg.object_instances:
+        if inst.is_instance and inst.parent is not None:
+            for e in plan["elements"]:
+                if _belongs(inst.parent.original, e["name"]):
+                    instances[e["name"]] = instances.get(e["name"], 0) + 1
+    cam = camera_check(run_id)
+    bad = [r for r in pm["parts"] if r["status"] != "ok"]
+    out = {"element_issues": [{k: r[k] for k in r if k in ("part", "status", "size_ratio_xyz", "center_offset_m",
+                                                           "count_found", "count_planned")} for r in bad],
+           "grounding": [gr for gr in grounding if gr["status"] != "ok"], "grounded_ok": sum(gr["status"] == "ok" for gr in grounding),
+           "instances": instances, "camera": cam, "elements_json": pm["json"], "tolerance_m": round(tol, 3)}
+    _write_journal(f"- scene_checks({label}): {len(bad)} element issue(s), "
+                   f"{len(out['grounding'])} grounding issue(s), hero frame {cam.get('frame_fraction')}")
+    return out
+
+
+def layout_sheet(run_id, label, res=512):
+    """Two panels: the plan camera's view (Workbench) and a top-down map with the planned
+    element boxes (blue, hero red) and the camera position and direction (green)."""
+    bf = _bf()
+    plan = _load_plan(run_id)
+    sc = bpy.context.scene
+    sdir = bf.run_dir(run_id, "steps")
+    cam = bpy.data.objects.get("BF_PlanCamera") or bpy.data.objects.get(plan_camera(run_id)["camera"])
+    rx, ry = plan["camera"].get("resolution", [1920, 1080])
+    saved = (sc.camera, sc.render.engine, sc.render.resolution_x, sc.render.resolution_y,
+             sc.render.resolution_percentage, sc.render.filepath, sc.render.image_settings.file_format,
+             sc.display.shading.light, sc.display.shading.color_type)
+    cam_path = os.path.join(sdir, f"_{label}_camera.png")
+    try:
+        sc.camera = cam
+        sc.render.engine = 'BLENDER_WORKBENCH'
+        sc.display.shading.light, sc.display.shading.color_type = 'STUDIO', 'MATERIAL'
+        sc.render.resolution_x, sc.render.resolution_y = res, max(1, int(res * ry / rx))
+        sc.render.resolution_percentage = 100
+        sc.render.image_settings.file_format = 'PNG'
+        sc.render.filepath = cam_path
+        bpy.ops.render.render(write_still=True)
+    finally:
+        (sc.camera, sc.render.engine, sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage,
+         sc.render.filepath, sc.render.image_settings.file_format, sc.display.shading.light,
+         sc.display.shading.color_type) = saved
+    mn, mx = _plan_bbox(plan)
+    cpos = Vector(plan["camera"]["location"])
+    lo = Vector((min(mn.x, cpos.x), min(mn.y, cpos.y), mn.z))
+    hi = Vector((max(mx.x, cpos.x), max(mx.y, cpos.y), mx.z))
+    center = (lo + hi) / 2
+    radius = max((hi - lo).length / 2, 1e-3)
+    top_path = os.path.join(sdir, f"_{label}_top.png")
+    rv = bf.render_view(top_path, None, "TOP", engine="BLENDER_WORKBENCH", res=res, samples=4,
+                        center=tuple(center), radius=radius)
+    top, _, _ = _load_rgba(top_path)
+    a = top[:, :, 3:4]
+    top[:, :, :3] = top[:, :, :3] * a + (1 - a)
+    top[:, :, 3] = 1
+    scale = radius * 2.3
+    px = scale / res
+    h0, v0 = center.x - scale / 2, center.y - scale / 2
+
+    def to_px(x, y):
+        return int((y - v0) / px), int((x - h0) / px)
+
+    def box(bb, col, wid=1):
+        r0, c0 = to_px(bb[0][0], bb[0][1])
+        r1, c1 = to_px(bb[1][0], bb[1][1])
+        r0, r1 = sorted((max(0, min(res - 1, r0)), max(0, min(res - 1, r1))))
+        c0, c1 = sorted((max(0, min(res - 1, c0)), max(0, min(res - 1, c1))))
+        for w in range(wid):
+            top[min(res - 1, r0 + w), c0:c1 + 1, :3] = col
+            top[max(0, r1 - w), c0:c1 + 1, :3] = col
+            top[r0:r1 + 1, min(res - 1, c0 + w), :3] = col
+            top[r0:r1 + 1, max(0, c1 - w), :3] = col
+
+    for e in plan["elements"]:
+        box(e["bbox_m"], (0.9, 0.1, 0.1) if e.get("hero") else (0.2, 0.4, 0.95), 2 if e.get("hero") else 1)
+    at = Vector(plan["camera"]["look_at"])
+    for t in np.linspace(0, 1, 200):
+        q = cpos.lerp(at, t)
+        r, c = to_px(q.x, q.y)
+        if 0 <= r < res and 0 <= c < res:
+            top[max(0, r - 1):r + 2, max(0, c - 1):c + 2, :3] = (0.1, 0.7, 0.2)
+    r, c = to_px(cpos.x, cpos.y)
+    top[max(0, r - 5):r + 6, max(0, c - 5):c + 6, :3] = (0.1, 0.7, 0.2)
+    camimg, _, _ = _load_rgba(cam_path)
+    os.remove(cam_path)
+    os.remove(top_path)
+    hgt = max(camimg.shape[0], top.shape[0])
+
+    def pad(im):
+        o = np.ones((hgt, im.shape[1], 4), dtype=np.float32)
+        o[hgt - im.shape[0]:] = im
+        return o
+
+    sheet = np.concatenate([pad(camimg), np.ones((hgt, 10, 4), np.float32), pad(top)], axis=1)
+    out = os.path.join(sdir, f"{label}.png")
+    _save_rgba(out, sheet)
+    return {"path": _p(out), "layout": "left: plan camera view; right: top-down map (up = +Y), blue = element "
+            "boxes, red = hero, green = camera and its line of sight",
+            "caption": f"left: perspective through the plan camera, lens {cam.data.lens:.0f} mm; right: "
+                       + bf.caption([{"label": "top", "camera": rv.get("camera")}])}
+
+
+# --------------------------------------------------------------------------
+# step sheets: what the modeler looks at after every phase
+# --------------------------------------------------------------------------
+
+def step_sheet(run_id, label, names, res=380):
+    """Four Workbench views (front, side, top, 3/4) in one image.
+
+    Front and side carry the target outline (reference or blueprint) in red,
+    so drift from the plan is visible at a glance. Saved under run_dir/steps/.
+    """
+    bf = _bf()
+    plan = None
+    try:
+        plan = _load_plan(run_id)
+    except RuntimeError:
+        pass
+    objs = bf._objects(names)
+    center, radius, mn, mx = bf._world_bbox(objs)
+    if plan:
+        pmn, pmx = _plan_bbox(plan)
+        mn2 = Vector((min(mn.x, pmn.x), min(mn.y, pmn.y), min(mn.z, pmn.z)))
+        mx2 = Vector((max(mx.x, pmx.x), max(mx.y, pmx.y), max(mx.z, pmx.z)))
+        center, radius = (mn2 + mx2) / 2, max((mx2 - mn2).length / 2, 1e-3)
+    sdir = bf.run_dir(run_id, "steps")
+    panels, cams = [], []
+    for v, key in (("FRONT", "front"), ("LEFT", "side"), ("TOP", "top"), ("PERSP", None)):
+        path = os.path.join(sdir, f"_{label}_{v.lower()}.png")
+        rv = bf.render_view(path, names, v, engine="BLENDER_WORKBENCH", res=res, samples=8,
+                            center=tuple(center), radius=radius)
+        cams.append({"label": key or "3/4", "camera": rv.get("camera")})
+        px, _, _ = _load_rgba(path)
+        os.remove(path)
+        a = px[:, :, 3:4]
+        px[:, :, :3] = px[:, :, :3] * a + (1.0 - a)  # flatten onto white: a transparent film would hide the outline
+        px[:, :, 3] = 1.0
+        if plan and key in ("front", "side"):
+            right, up, _ = _view_axes(key)
+            scale = radius * 2.3
+            ch, cv = center.dot(right), center.dot(up)
+            g = _Grid(ch - scale / 2, ch + scale / 2, cv - scale / 2, cv + scale / 2, res=res, margin=0.0)
+            g.w = g.h = res
+            g.px = scale / res
+            g.h0, g.v0 = ch - scale / 2, cv - scale / 2
+            for p in plan.get("parts", []):  # planned part boxes, thin blue
+                bb = p.get("bbox_m")
+                if not bb:
+                    continue
+                h0, h1, v0, v1 = _project_extent(key, Vector(bb[0]), Vector(bb[1]))
+                c0 = int((h0 - g.h0) / g.px); c1 = int((h1 - g.h0) / g.px)
+                r0 = int((v0 - g.v0) / g.px); r1 = int((v1 - g.v0) / g.px)
+                c0, c1 = max(0, min(res - 1, c0)), max(0, min(res - 1, c1))
+                r0, r1 = max(0, min(res - 1, r0)), max(0, min(res - 1, r1))
+                for rr in (r0, r1):
+                    px[rr, c0:c1 + 1, :3] = (0.2, 0.4, 0.95)
+                for cc in (c0, c1):
+                    px[r0:r1 + 1, cc, :3] = (0.2, 0.4, 0.95)
+            target, _ = _target_mask(run_id, plan, key, g)
+            if target is not None and target.shape == px.shape[:2]:
+                edge = target & ~_erode(target)
+                edge = _dilate(edge)
+                px[edge, 0], px[edge, 1], px[edge, 2] = 0.9, 0.1, 0.1
+        panels.append(px)
+    top = np.concatenate([panels[0], panels[1]], axis=1)
+    bottom = np.concatenate([panels[2], panels[3]], axis=1)
+    sheet = np.concatenate([bottom, top], axis=0)  # Blender images are stored bottom-up
+    out = os.path.join(sdir, f"{label}.png")
+    _save_rgba(out, sheet)
+    _write_journal(f"- step_sheet({label}) -> {_p(out)}")
+    return {"path": _p(out), "layout": "top-left front, top-right side, bottom-left top, bottom-right 3/4; "
+                                       "red = target outline, blue = planned part boxes",
+            "caption": bf.caption(cams)}
