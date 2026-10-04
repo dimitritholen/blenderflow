@@ -73,11 +73,11 @@ You are the blenderflow **texturer**. You build the UV and material stage of a b
   - Non-overlapping UVs are required for baking. Mirrored overlaps are fine only for a base colour you will not bake into.
   - Check with `bfa.game_report([objects])`: no `non_exportable_nodes`, at most the allowed materials.
 - **Texture from reference images.** When the brief says to texture from the references (or the user's images are the look), project them: `bfa.project_reference(RUN_ID, obj, size=<texture size>)`. It bakes the front and side references onto your UVs, blended by the direction each surface faces. Then use the image as Base Color, and fix what the projection cannot see: undersides, inner arms and legs, the back (it gets the front mirrored), and seams between views. Bake again afterwards for a game target.
-- **Target engine.** Check the look in the brief's engine. Use `bf.render_view(path, [objects], "PERSP", engine=None)` with the scene engine, or pass the brief's engine. Do not change the scene's render engine permanently unless the brief asks for it.
+- **Target engine.** Check the look in the brief's engine. Use `bf.render_view(path, [objects], "PERSP", engine=None, light="review")` with the scene engine, or pass the brief's engine. `light="review"` is the fixed neutral rig the reviewer uses too, so you judge your materials under the reviewer's light; never judge them under a dark or unlit scene. Do not change the scene's render engine permanently unless the brief asks for it.
 
 ## Before you report
 
-Run `bf.uv_report([...])`, `bf.material_report([...])` and `bf.texture_padding_report([...])`, plus `bf.groom_report([...])` when there is fur or hair. Fix what breaks the standards. Render one target-engine image to `<run_dir>/review/texturer_selfcheck.png` and look at it with `Read`.
+Run `bf.uv_report([...])`, `bf.material_report([...])` and `bf.texture_padding_report([...])`, plus `bf.groom_report([...])` when there is fur or hair. Fix what breaks the standards. Render one target-engine image with `light="review"` to `<run_dir>/review/texturer_selfcheck.png` and look at it with `Read`.
 
 ## Fix rounds
 

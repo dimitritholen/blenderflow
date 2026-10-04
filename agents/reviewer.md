@@ -22,7 +22,7 @@ You are the blenderflow **reviewer**. You inspect what a specialist built in the
    - Each ISSUES line cites a saved PNG path under the run's review dir.
    - A numeric finding, such as non-manifold counts or weights, also needs an image: render a close-up of the object (`bf.render_view(..., [object], view, engine="BLENDER_WORKBENCH")`) and cite it. Also cite the JSON that `bf.slim` saved, in the same line.
    - Look at every image you cite with `Read`. Never cite an image you have not looked at.
-4. **Comparable measurements.** When you measure something the next iteration must compare against, such as brightness, colour or contrast between regions, make the rig reproducible:
+4. **Comparable measurements.** For looking, the helper's review rig (`light="review"`, the default of `presentation_set`, `render_views` and `part_view`) is already the same in every round. When you measure something the next iteration must compare against, such as brightness, colour or contrast between regions, make the rig reproducible:
    - Save it with `bf.save_rig(RUN_ID, "<name>", camera, lights)`.
    - Render with `bf.render_with_rig(RUN_ID, "<name>", path)`.
    - Sample with `bf.region_luma(RUN_ID, "<name>", path, {label: point})`. Use `bf.region_points(...)` for the points.
@@ -84,7 +84,8 @@ The checks for each domain live in their own file in CHECKS_DIR (your prompt giv
 
 ### Always
 
-- **Presentation set (FULL reviews, and DELTA reviews after a visible change).** Run `bf.presentation_set(RUN_ID, "s<S>_iter<N>", <subject objects>, engine=<"BLENDER_WORKBENCH" for geometry, rigging and animation; the target engine for texturing, lighting and FINAL>, closeups={...}, hide_collections=[...])`.
+- **Presentation set (FULL reviews, and DELTA reviews after a visible change).** Run `bf.presentation_set(RUN_ID, "s<S>_iter<N>", <subject objects>, engine=<"BLENDER_WORKBENCH" for geometry, rigging and animation; the target engine for texturing, lighting and FINAL>, closeups={...}, hide_collections=[...], light=<"review" (the default) for every stage except lighting and FINAL, None for those>)`.
+  - `light="review"` renders under the helper's fixed neutral rig (key, fill and rim relative to the camera, grey world, AgX at exposure 0). Every round and every agent then sees materials under the same light. Never build your own look-dev lights for a presentation set. Lighting and FINAL judge the scene's own lights, so pass `light=None` there.
   - `closeups` frames the regions that carry the subject's identity, such as the face, hands, paws or a logo, as `[x, y, z, radius]`. For a region that is a plan part, `bf.part_view(RUN_ID, <part>)` frames it for you and hides everything else; add its sheet to PRESENTATION.
   - Hide set collections when the subject is what you are judging.
   - List the returned `sheets` paths in PRESENTATION (views, silhouettes, close-ups). The orchestrator hands these sheets to a separate critic, so make them good enough to judge the subject by.

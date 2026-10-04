@@ -250,9 +250,48 @@ def _mark_temp(ob):
 # renders (deterministic evidence, no UI dependency)
 # --------------------------------------------------------------------------
 
+# The fixed review rig: (name, energy, elevation deg, azimuth deg relative to the camera).
+# Azimuth 0 is the camera's own direction, positive to the camera's left.
+REVIEW_RIG = (("key", 3.0, 45.0, 40.0), ("fill", 1.0, 15.0, -60.0), ("rim", 2.0, 30.0, 180.0))
+REVIEW_WORLD = (0.5, 0.5, 0.5, 0.35)  # grey world colour and strength
+
+
+def _review_rig(scene, cam_rot, saved):
+    """Hide the scene's lights, add the review suns and a grey world; render_view restores."""
+    for ob in scene.objects:
+        if ob.type == 'LIGHT' and not ob.hide_render:
+            ob.hide_render = True
+            saved["lights"].append(ob)
+    temps = []
+    cam_m = cam_rot.to_matrix()
+    for name, energy, elev, azim in REVIEW_RIG:
+        ld = bpy.data.lights.new(f"bf_review_{name}", 'SUN')
+        ld.energy = energy
+        sun = _mark_temp(bpy.data.objects.new(f"bf_review_{name}", ld))
+        # a sun shines along its local -Z: start on the camera's axis, swing left, then up
+        sun.matrix_world = (cam_m @ Matrix.Rotation(math.radians(-azim), 3, 'Y')
+                            @ Matrix.Rotation(math.radians(-elev), 3, 'X')).to_4x4()
+        scene.collection.objects.link(sun)
+        temps.append(sun)
+    wd = bpy.data.worlds.new("bf_review_world")
+    wd[TEMP_TAG] = True
+    wd.use_nodes = True
+    bg = next(n for n in wd.node_tree.nodes if n.type == 'BACKGROUND')
+    bg.inputs['Color'].default_value = REVIEW_WORLD[:3] + (1.0,)
+    bg.inputs['Strength'].default_value = REVIEW_WORLD[3]
+    scene.world = wd
+    vs = scene.view_settings
+    try:
+        vs.view_transform = 'AgX'
+    except TypeError:
+        vs.view_transform = 'Filmic'
+    vs.look, vs.exposure = 'None', 0.0
+    return temps
+
+
 def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16,
                 frame=None, ortho=None, add_light_if_dark=True, center=None, radius=None,
-                silhouette=False, hide_collections=(), time_limit=20, cache=True, clip_to=None):
+                silhouette=False, hide_collections=(), time_limit=20, cache=True, clip_to=None, light=None):
     """Render the targets from a temporary camera and save a PNG.
 
     engine: None keeps the scene engine; "BLENDER_WORKBENCH" gives fast solid
@@ -262,6 +301,11 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
     hide_collections: collections hidden from this render (e.g. a "Set").
     clip_to: metres in front of the centre that stay visible; anything nearer the camera is
     clipped away (a close-up of ear.L from the side without ear.R in front of it).
+    light: None renders with the scene's own lights and world. "review" swaps in the fixed
+    neutral review rig for this render only (key, fill and rim suns placed relative to the
+    camera, a grey world, AgX view transform at exposure 0; the scene's lights are hidden and
+    restored), so material and texture reviews look the same in every round and for every
+    agent. It has no effect in Workbench, which uses its own studio light.
     time_limit: seconds per Cycles render (denoising on), so one review render stays short.
     cache: reuse an earlier render when the scene state and every parameter are identical
     (the result says "cached": true). Pass cache=False to force a fresh render.
@@ -271,7 +315,7 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
     if cache:
         params = [view.upper(), engine, res, samples, frame, ortho, add_light_if_dark,
                   list(center) if center is not None else None, radius, silhouette, sorted(hide_collections),
-                  time_limit, sorted(names) if names else None, clip_to]
+                  time_limit, sorted(names) if names else None, clip_to, light]
         key = hashlib.sha1((_state_hash() + json.dumps(params, default=str)).encode()).hexdigest()
         hit = _cache_get(path, key)
         if hit:
@@ -293,6 +337,7 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
         "wb_bg": (scene.display.shading.background_type, tuple(scene.display.shading.background_color)),
         "view": (scene.view_settings.view_transform, scene.view_settings.look, scene.view_settings.exposure),
         "colls": {n: bpy.data.collections[n].hide_render for n in hide_collections if n in bpy.data.collections},
+        "lights": [],
     }
     temps = []
     try:
@@ -345,6 +390,8 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
             wd[TEMP_TAG] = True
             wd.color = (1.0, 1.0, 1.0)
             scene.world = wd
+        if light == "review" and r.engine != 'BLENDER_WORKBENCH':
+            temps += _review_rig(scene, rot, saved)
         lit = any(o.type == 'LIGHT' and not o.hide_render for o in scene.objects)
         world_bright = False
         w = scene.world
@@ -402,6 +449,8 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
             bpy.data.worlds.remove(tmp_world)
         for n, h in saved["colls"].items():
             bpy.data.collections[n].hide_render = h
+        for ob in saved["lights"]:
+            ob.hide_render = False
         if scene.frame_current != saved["frame"]:
             scene.frame_set(saved["frame"])
         for ob in temps:
@@ -414,7 +463,7 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
 
 
 def presentation_set(run_id, prefix, names, engine=None, closeups=None, hide_collections=(), res=512, samples=16,
-                     time_limit=20):
+                     time_limit=20, light="review"):
     """The standard images every review hands to the critic, plus contact sheets.
 
     beauty (3/4 front, target engine), front, side, back 3/4, plus black-on-white
@@ -422,6 +471,8 @@ def presentation_set(run_id, prefix, names, engine=None, closeups=None, hide_col
     for regions that carry the subject's identity (face, hands, paws...).
     Read the sheets, not the single images: one sheet costs a fraction of the tokens.
     sheets: views (beauty, front / side, back34), silhouettes, closeups.
+    light: "review" (default) renders under the fixed review rig, so rounds stay comparable;
+    None uses the scene's own lights (lighting stage and FINAL).
     """
     out = {}
     d = run_dir(run_id, "review")
@@ -432,13 +483,13 @@ def presentation_set(run_id, prefix, names, engine=None, closeups=None, hide_col
     for label, view, eng, sil in shots:
         path = os.path.join(d, f"{prefix}_present_{label}.png")
         rv = render_view(path, names, view, engine=eng, res=res, samples=samples, ortho=False,
-                         silhouette=sil, hide_collections=hide_collections, time_limit=time_limit)
+                         silhouette=sil, hide_collections=hide_collections, time_limit=time_limit, light=light)
         out[label], cams[label] = rv["path"], rv.get("camera")
     for label, (x, y, z, rad) in (closeups or {}).items():
         path = os.path.join(d, f"{prefix}_present_close_{label}.png")
         rv = render_view(path, names, "PERSP", engine=engine, res=res, samples=samples,
                          center=(x, y, z), radius=rad, ortho=False,
-                         hide_collections=hide_collections, time_limit=time_limit)
+                         hide_collections=hide_collections, time_limit=time_limit, light=light)
         out[f"close_{label}"], cams[f"close_{label}"] = rv["path"], rv.get("camera")
     sheets = {
         "views": contact_sheet([out["beauty"], out["front"], out["side"], out["back34"]],
@@ -461,12 +512,14 @@ def presentation_set(run_id, prefix, names, engine=None, closeups=None, hide_col
 
 
 def render_views(run_id, prefix, names=None, views=("FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM", "PERSP"),
-                 engine="BLENDER_WORKBENCH", res=384, samples=16, frame=None):
-    """Render each view and stitch them into one contact sheet (read the sheet, not the singles)."""
+                 engine="BLENDER_WORKBENCH", res=384, samples=16, frame=None, light="review"):
+    """Render each view and stitch them into one contact sheet (read the sheet, not the singles).
+
+    light: "review" uses the fixed review rig in EEVEE and Cycles; None the scene's own lights."""
     out = []
     for v in views:
         path = os.path.join(run_dir(run_id, "review"), f"{prefix}_{v.lower()}.png")
-        out.append(render_view(path, names, v, engine=engine, res=res, samples=samples, frame=frame))
+        out.append(render_view(path, names, v, engine=engine, res=res, samples=samples, frame=frame, light=light))
     sheet = contact_sheet([o["path"] for o in out], os.path.join(run_dir(run_id, "review"), f"{prefix}_sheet.png"),
                           cols=4)
     return {"renders": [o["path"] for o in out], "sheet": sheet["path"],
@@ -508,7 +561,7 @@ def _part_bounds(part, names=None):
 
 
 def part_view(run_id, part, views=("FRONT", "LEFT", "PERSP"), margin=0.15, engine="BLENDER_WORKBENCH", res=384,
-              label=None, names=None, samples=16, time_limit=20):
+              label=None, names=None, samples=16, time_limit=20, light="review"):
     """Close-up renders of one part with everything else hidden, as one captioned sheet.
 
     The camera frames the part's vertices on the evaluated mesh (its vertex group; an object
@@ -520,6 +573,7 @@ def part_view(run_id, part, views=("FRONT", "LEFT", "PERSP"), margin=0.15, engin
     or the head; clipped neighbours can show open cut faces, which are not defects. Use it
     while fixing a part and in DELTA reviews: a face fills the frame instead of 40 px of a
     full-body sheet. Renders are cached like render_view. names: limit the search to these objects.
+    light: "review" (default) uses the fixed review rig in EEVEE and Cycles; None the scene's lights.
     """
     obs, mn, mx = _part_bounds(part, names)
     source = "mesh"
@@ -565,7 +619,8 @@ def part_view(run_id, part, views=("FRONT", "LEFT", "PERSP"), margin=0.15, engin
             look = VIEWS[v.upper()].to_matrix() @ Vector((0, 0, -1))
             depth = sum(abs(look[i]) * half[i] for i in range(3)) + 0.3 * radius  # slack for eyes, noses
             out.append(render_view(path, sorted(keep), v, engine=engine, res=res, samples=samples,
-                                   center=tuple(center), radius=radius, time_limit=time_limit, clip_to=depth))
+                                   center=tuple(center), radius=radius, time_limit=time_limit, clip_to=depth,
+                                   light=light))
     finally:
         for o in hidden:
             o.hide_render = False
