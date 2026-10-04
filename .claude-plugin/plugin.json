@@ -1,6 +1,6 @@
 {
   "name": "blenderflow",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Multi-agent build, review and fix loop for Blender: modeler, texturer, rigger and animator specialists, an evidence-based reviewer, and an orchestrator skill that chains them with snapshots and up to 3 fix iterations per stage.",
   "author": {
     "name": "Dimitri Tholen",

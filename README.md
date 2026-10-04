@@ -14,6 +14,7 @@ You describe what you want ("Model a low-poly wooden chair and give it a wood ma
 | `agents/rigger.md` | Armature, weights, IK/FK, deformation at extreme poses. |
 | `agents/animator.md` | Keyframes: frame range and fps, clean F-curves, planted feet, loops. |
 | `agents/lighter.md` | The shot: camera, lights, world and volumetric atmosphere, colour management, render settings, and the final render, with exposure, noise, focus and composition targets. |
+| `agents/critic.md` | Judges whether the result looks like what you asked for. It works from images and the original request only, never from the specialist's report: a blind read ("what is this?"), identity traits of the subject, a word-by-word request match, and ranked improvements for each domain. It never touches Blender. |
 | `agents/reviewer.md` | Read-only inspection. It returns the verdict contract below, with an evidence path on every issue. |
 | `scripts/bf_blender.py` | A helper that agents load into Blender through `execute_blender_code`. It handles snapshots and rollback, deterministic renders from temporary cameras, viewport captures (wireframe, face orientation), and numeric checks for meshes, UVs, materials, rigs and animation. `topology_report` checks deformation topology: edge rings and poles per joint (from the rig, or from given joint positions before rigging), quad ratio, valence, non-planar and skinny faces, density spread and self-intersection. It also provides a scene fingerprint, so the reviewer can prove it changed nothing, and cleanup of temporary review objects. |
 
@@ -21,7 +22,7 @@ You describe what you want ("Model a low-poly wooden chair and give it a wood ma
 
 1. The orchestrator saves a snapshot, `s<stage>-<domain>-iter0.blend`, to the run directory with `save_as_mainfile(copy=True)`. Your own file is never touched.
 2. The specialist builds and returns a completion report: what it built, object names, assumptions, and known limitations.
-3. A fresh reviewer inspects the result and returns a verdict.
+3. A fresh reviewer inspects the result, renders a standard presentation set (beauty, front, side, silhouettes, identity close-ups) and returns a verdict. A fresh critic then judges those images against your request, without seeing any reports. The stage verdict is the worse of the two.
 4. On `FAIL` or `PASS_WITH_ISSUES`, the orchestrator snapshots again and sends the report to the same specialist with `SendMessage`, so the specialist keeps its context. Then it reviews again. A fix round that adds BLOCKERs is rolled back to its snapshot.
 5. The loop allows up to 3 fix rounds, so up to 4 reviews per stage. If issues remain after that, the orchestrator stops and shows them with evidence. It does not loop further.
 

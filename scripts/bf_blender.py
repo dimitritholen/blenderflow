@@ -209,11 +209,15 @@ def _mark_temp(ob):
 # --------------------------------------------------------------------------
 
 def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16,
-                frame=None, ortho=None, add_light_if_dark=True):
+                frame=None, ortho=None, add_light_if_dark=True, center=None, radius=None,
+                silhouette=False, hide_collections=()):
     """Render the targets from a temporary camera and save a PNG.
 
     engine: None keeps the scene engine; "BLENDER_WORKBENCH" gives fast solid
     shading for geometry checks. Ortho views default to orthographic cameras.
+    center / radius: frame a point instead of the objects' bounds (close-ups).
+    silhouette: flat black shape on white (Workbench), for reading the outline.
+    hide_collections: collections hidden from this render (e.g. a "Set").
     Every touched setting is restored and the temporary camera/light removed.
     """
     scene = bpy.context.scene
@@ -225,13 +229,22 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
         "eevee": scene.eevee.taa_render_samples,
         "cycles": scene.cycles.samples if hasattr(scene, "cycles") else None,
         "wb_light": scene.display.shading.light, "wb_color": scene.display.shading.color_type,
+        "wb_single": tuple(scene.display.shading.single_color),
+        "wb_outline": scene.display.shading.show_object_outline, "world": scene.world,
+        "wb_bg": (scene.display.shading.background_type, tuple(scene.display.shading.background_color)),
+        "view": (scene.view_settings.view_transform, scene.view_settings.look, scene.view_settings.exposure),
+        "colls": {n: bpy.data.collections[n].hide_render for n in hide_collections if n in bpy.data.collections},
     }
     temps = []
     try:
         if frame is not None:
             scene.frame_set(frame)
         objs = _objects(names)
-        center, radius, _, _ = _world_bbox(objs)
+        bc, br, _, _ = _world_bbox(objs)
+        center = Vector(center) if center is not None else bc
+        radius = radius if radius is not None else br
+        for n in saved["colls"]:
+            bpy.data.collections[n].hide_render = True
         rot = VIEWS[view.upper()]
         look = rot.to_matrix() @ Vector((0, 0, -1))
         cam_data = bpy.data.cameras.new("bf_review_cam")
@@ -252,11 +265,24 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
         cam.matrix_world = Matrix.Translation(center - look * dist) @ rot.to_matrix().to_4x4()
         scene.camera = cam
 
+        if silhouette:
+            engine = 'BLENDER_WORKBENCH'
         if engine:
             r.engine = engine
         if r.engine == 'BLENDER_WORKBENCH':
             scene.display.shading.light = 'STUDIO'
             scene.display.shading.color_type = 'MATERIAL'
+        if silhouette:
+            sh = scene.display.shading
+            sh.light, sh.color_type, sh.single_color = 'FLAT', 'SINGLE', (0.0, 0.0, 0.0)
+            sh.show_object_outline = False
+            sh.background_type, sh.background_color = 'VIEWPORT', (1.0, 1.0, 1.0)
+            vs = scene.view_settings
+            vs.view_transform, vs.look, vs.exposure = 'Standard', 'None', 0.0
+            wd = bpy.data.worlds.new("bf_review_world")
+            wd[TEMP_TAG] = True
+            wd.color = (1.0, 1.0, 1.0)
+            scene.world = wd
         lit = any(o.type == 'LIGHT' and not o.hide_render for o in scene.objects)
         world_bright = False
         w = scene.world
@@ -297,6 +323,16 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
         if saved["cycles"] is not None:
             scene.cycles.samples = saved["cycles"]
         scene.display.shading.light, scene.display.shading.color_type = saved["wb_light"], saved["wb_color"]
+        scene.display.shading.single_color = saved["wb_single"]
+        scene.display.shading.show_object_outline = saved["wb_outline"]
+        scene.display.shading.background_type, scene.display.shading.background_color = saved["wb_bg"]
+        scene.view_settings.view_transform, scene.view_settings.look, scene.view_settings.exposure = saved["view"]
+        tmp_world = scene.world if scene.world is not saved["world"] else None
+        scene.world = saved["world"]
+        if tmp_world is not None and tmp_world.get(TEMP_TAG):
+            bpy.data.worlds.remove(tmp_world)
+        for n, h in saved["colls"].items():
+            bpy.data.collections[n].hide_render = h
         if scene.frame_current != saved["frame"]:
             scene.frame_set(saved["frame"])
         for ob in temps:
@@ -306,6 +342,30 @@ def render_view(path, names=None, view="PERSP", engine=None, res=900, samples=16
                 bpy.data.cameras.remove(data)
             elif isinstance(data, bpy.types.Light):
                 bpy.data.lights.remove(data)
+
+
+def presentation_set(run_id, prefix, names, engine=None, closeups=None, hide_collections=(), res=900, samples=64):
+    """The standard images every review hands to the critic.
+
+    beauty (3/4 front, target engine), front, side, back 3/4, plus black-on-white
+    silhouettes from the front, side and 3/4. closeups: {"label": [x, y, z, radius]}
+    for regions that carry the subject's identity (face, hands, paws...).
+    """
+    out = {}
+    d = run_dir(run_id, "review")
+    shots = [("beauty", "PERSP", engine, False), ("front", "FRONT", engine, False),
+             ("side", "LEFT", engine, False), ("back34", "PERSP_BACK", engine, False),
+             ("sil_front", "FRONT", None, True), ("sil_side", "LEFT", None, True), ("sil_34", "PERSP", None, True)]
+    for label, view, eng, sil in shots:
+        path = os.path.join(d, f"{prefix}_present_{label}.png")
+        out[label] = render_view(path, names, view, engine=eng, res=res, samples=samples, ortho=False,
+                                 silhouette=sil, hide_collections=hide_collections)["path"]
+    for label, (x, y, z, rad) in (closeups or {}).items():
+        path = os.path.join(d, f"{prefix}_present_close_{label}.png")
+        out[f"close_{label}"] = render_view(path, names, "PERSP", engine=engine, res=res, samples=samples,
+                                            center=(x, y, z), radius=rad, ortho=False,
+                                            hide_collections=hide_collections)["path"]
+    return out
 
 
 def render_views(run_id, prefix, names=None, views=("FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM", "PERSP"),
@@ -766,8 +826,10 @@ def uv_report(names=None, res=256):
             ratio = (ua / totaluv) / (a3 / total3d)
             if ratio < 0.5 or ratio > 2.0:
                 stretched_area += a3
-                stretched.append((round(ratio, 3), f.index))
-        stretched.sort(key=lambda t: abs(math.log(t[0])), reverse=True)
+                stretched.append((ratio, f.index))
+        # sort on the raw ratio: a rounded ratio can hit 0 and break log()
+        stretched.sort(key=lambda t: abs(math.log(max(t[0], 1e-12))), reverse=True)
+        stretched = [(round(r, 3), i) for r, i in stretched]
         isl = _uv_islands(bm, uv)
         tris_by_island = {}
         for f in bm.faces:
@@ -1364,6 +1426,187 @@ def groom_report(names=None):
 
 
 # --------------------------------------------------------------------------
+# measurement rigs: identical camera + lights across agents and iterations
+# --------------------------------------------------------------------------
+
+def _rig_path(run_id, name):
+    return os.path.join(run_dir(run_id, "rigs"), f"{name}.json")
+
+
+def save_rig(run_id, name, camera, lights, res=(600, 600), engine="CYCLES", samples=64, hide_collections=(),
+             view_transform="Standard", look="None", exposure=0.0):
+    """Store a measurement rig so later renders are comparable.
+
+    camera: {"location": [x,y,z], "look_at": [x,y,z], "lens": 50}
+    lights: [{"type": "SUN", "energy": 3, "rotation_deg": [50,0,150], "location": [x,y,z],
+              "color": [1,1,1], "size": 0.1}]
+    The rig replaces the scene's own lights and world while it renders, so a
+    'key-only' rig measures the asset, not the current lighting.
+    hide_collections: collections (e.g. a 'Set') hidden from the render, so set
+    pieces cannot shadow or occlude the asset being measured.
+    view_transform / look / exposure are pinned for the render, so a later change
+    to the scene's colour management cannot shift the measurement.
+    """
+    spec = {"camera": camera, "lights": lights, "res": list(res), "engine": engine, "samples": samples,
+            "hide_collections": list(hide_collections),
+            "view_transform": view_transform, "look": look, "exposure": exposure}
+    p = _rig_path(run_id, name)
+    with open(p, "w", encoding="utf-8") as fh:
+        json.dump(spec, fh, indent=2)
+    return {"rig": _p(p)}
+
+
+def render_with_rig(run_id, name, path):
+    """Render through a saved rig. Scene lights and world are switched off for
+    the render and restored; temp camera and lights are removed."""
+    with open(_rig_path(run_id, name), encoding="utf-8") as fh:
+        spec = json.load(fh)
+    scene = bpy.context.scene
+    r = scene.render
+    saved = {"camera": scene.camera, "world": scene.world, "engine": r.engine,
+             "res": (r.resolution_x, r.resolution_y, r.resolution_percentage),
+             "fp": r.filepath, "fmt": r.image_settings.file_format,
+             "samples": scene.cycles.samples if hasattr(scene, "cycles") else None,
+             "tl": scene.cycles.time_limit if hasattr(scene, "cycles") else None,
+             "hidden": {o.name: o.hide_render for o in scene.objects if o.type == 'LIGHT'},
+             "view": (scene.view_settings.view_transform, scene.view_settings.look, scene.view_settings.exposure),
+             "colls": {n: bpy.data.collections[n].hide_render for n in spec.get("hide_collections", [])
+                       if n in bpy.data.collections}}
+    temps = []
+    try:
+        c = spec["camera"]
+        cd = bpy.data.cameras.new("bf_rig_cam")
+        cd.lens = c.get("lens", 50)
+        cam = _mark_temp(bpy.data.objects.new("bf_rig_cam", cd))
+        scene.collection.objects.link(cam)
+        temps.append(cam)
+        loc, tgt = Vector(c["location"]), Vector(c["look_at"])
+        cam.matrix_world = Matrix.Translation(loc) @ (tgt - loc).to_track_quat('-Z', 'Y').to_matrix().to_4x4()
+        scene.camera = cam
+        for o in scene.objects:
+            if o.type == 'LIGHT' and not o.get(TEMP_TAG):
+                o.hide_render = True
+        scene.world = None
+        for n in saved["colls"]:
+            bpy.data.collections[n].hide_render = True
+        vs = scene.view_settings
+        vs.view_transform = spec.get("view_transform", "Standard")
+        vs.look = spec.get("look", "None")
+        vs.exposure = spec.get("exposure", 0.0)
+        for i, l in enumerate(spec["lights"]):
+            ld = bpy.data.lights.new(f"bf_rig_light{i}", l.get("type", "SUN"))
+            ld.energy = l.get("energy", 3.0)
+            ld.color = l.get("color", [1, 1, 1])
+            if hasattr(ld, "angle") and l.get("type", "SUN") == "SUN":
+                ld.angle = math.radians(l.get("angle_deg", 1.0))
+            elif hasattr(ld, "size"):
+                ld.size = l.get("size", 0.1)
+            lo = _mark_temp(bpy.data.objects.new(f"bf_rig_light{i}", ld))
+            lo.location = l.get("location", [0, 0, 1])
+            lo.rotation_euler = Euler([math.radians(a) for a in l.get("rotation_deg", [0, 0, 0])])
+            scene.collection.objects.link(lo)
+            temps.append(lo)
+        r.engine = spec.get("engine", "CYCLES")
+        r.resolution_x, r.resolution_y = spec["res"]
+        r.resolution_percentage = 100
+        if hasattr(scene, "cycles"):
+            scene.cycles.samples = spec.get("samples", 64)
+            scene.cycles.time_limit = 30
+        r.image_settings.file_format = 'PNG'
+        r.filepath = path
+        t = time.time()
+        bpy.ops.render.render(write_still=True)
+        return {"path": _p(path), "rig": name, "seconds": round(time.time() - t, 1)}
+    finally:
+        scene.camera, scene.world, r.engine = saved["camera"], saved["world"], saved["engine"]
+        r.resolution_x, r.resolution_y, r.resolution_percentage = saved["res"]
+        r.filepath, r.image_settings.file_format = saved["fp"], saved["fmt"]
+        if saved["samples"] is not None:
+            scene.cycles.samples, scene.cycles.time_limit = saved["samples"], saved["tl"]
+        for n, h in saved["hidden"].items():
+            if n in bpy.data.objects:
+                bpy.data.objects[n].hide_render = h
+        for n, h in saved["colls"].items():
+            bpy.data.collections[n].hide_render = h
+        scene.view_settings.view_transform, scene.view_settings.look, scene.view_settings.exposure = saved["view"]
+        for ob in temps:
+            data = ob.data
+            bpy.data.objects.remove(ob, do_unlink=True)
+            if isinstance(data, bpy.types.Camera):
+                bpy.data.cameras.remove(data)
+            elif isinstance(data, bpy.types.Light):
+                bpy.data.lights.remove(data)
+
+
+def region_points(obj_name, vgroup, min_weight=0.8, facing=None, max_angle_deg=60, side=None):
+    """World-space centroid of a vertex group's verts (optionally only those
+    whose normal points along `facing`), for use as a region_luma sample.
+
+    side: "+X" or "-X" keeps only verts on that side of the object's local X=0,
+    so a symmetric group (both ears) does not average into the gap between them.
+    """
+    ob = bpy.data.objects[obj_name]
+    gi = ob.vertex_groups[vgroup].index
+    mw = ob.matrix_world
+    n3 = mw.to_3x3()
+    fdir = Vector(facing).normalized() if facing else None
+    pts = []
+    for v in ob.data.vertices:
+        if any(g.group == gi and g.weight >= min_weight for g in v.groups):
+            if side == "+X" and v.co.x <= 0 or side == "-X" and v.co.x >= 0:
+                continue
+            if fdir is not None and (n3 @ v.normal).normalized().angle(fdir) > math.radians(max_angle_deg):
+                continue
+            pts.append(mw @ v.co)
+    if not pts:
+        return None
+    c = sum(pts, Vector()) / len(pts)
+    return [round(c.x, 5), round(c.y, 5), round(c.z, 5)]
+
+
+def region_luma(run_id, rig, image_path, regions, box_px=24):
+    """Mean luminance in square boxes around world points, projected through a
+    saved rig's camera. regions: {"label": [x, y, z]}. Returns luma per region
+    and every pairwise ratio, so two iterations can be compared directly."""
+    import numpy as np
+    with open(_rig_path(run_id, rig), encoding="utf-8") as fh:
+        spec = json.load(fh)
+    img = bpy.data.images.load(image_path, check_existing=False)
+    try:
+        w, h = img.size
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+    finally:
+        bpy.data.images.remove(img)
+    px = px.reshape(h, w, 4)
+    lum = 0.2126 * px[:, :, 0] + 0.7152 * px[:, :, 1] + 0.0722 * px[:, :, 2]
+    c = spec["camera"]
+    loc, tgt = Vector(c["location"]), Vector(c["look_at"])
+    rot = (tgt - loc).to_track_quat('-Z', 'Y').to_matrix()
+    sensor = 36.0
+    out = {}
+    half = box_px // 2
+    for label, p in regions.items():
+        d = rot.transposed() @ (Vector(p) - loc)
+        if d.z >= 0:
+            out[label] = None
+            continue
+        # pinhole projection, sensor fit horizontal, square or wide frame
+        fx = c.get("lens", 50) / sensor * w
+        u = w / 2 + fx * d.x / -d.z
+        v = h / 2 + fx * d.y / -d.z
+        x0, y0 = int(u) - half, int(v) - half
+        if x0 < 0 or y0 < 0 or x0 + box_px > w or y0 + box_px > h:
+            out[label] = None
+            continue
+        out[label] = {"luma": round(float(lum[y0:y0 + box_px, x0:x0 + box_px].mean()), 4), "pixel": [int(u), int(v)]}
+    labels = [k for k, v in out.items() if v]
+    ratios = {f"{a}/{b}": round(out[a]["luma"] / max(out[b]["luma"], 1e-6), 3)
+              for a in labels for b in labels if a != b}
+    return {"rig": rig, "image": _p(image_path), "box_px": box_px, "regions": out, "ratios": ratios}
+
+
+# --------------------------------------------------------------------------
 # shot: camera, lighting, render
 # --------------------------------------------------------------------------
 
@@ -1433,9 +1676,14 @@ def _image_stats(path):
     }
 
 
-def shot_report(image_path, names=None):
+def shot_report(image_path, names=None, focus_target=None):
     """Judge a final shot: exposure and noise from the image, plus composition,
-    focus, lighting, atmosphere and render settings from the scene."""
+    focus, lighting, atmosphere and render settings from the scene.
+
+    focus_target: world point that must be sharp (e.g. between the eyes). Without
+    it, focus error is measured against the subject's bounding-box centre, which
+    is wrong for close-ups focused on a face.
+    """
     from bpy_extras.object_utils import world_to_camera_view
     scene = bpy.context.scene
     cam = scene.camera
@@ -1482,7 +1730,10 @@ def shot_report(image_path, names=None):
                      "dof": dof.use_dof, "fstop": dof.aperture_fstop if dof.use_dof else None,
                      "focus_object": dof.focus_object.name if dof.use_dof and dof.focus_object else None,
                      "focus_distance_m": round(focus, 3) if focus else None,
-                     "focus_error_m": round(abs(focus - comp["camera_to_subject_m"]), 3) if focus and comp else None}
+                     "focus_error_m": (round(abs(focus - (Vector(focus_target) - cam.matrix_world.translation).length), 4)
+                                       if focus and focus_target else
+                                       round(abs(focus - comp["camera_to_subject_m"]), 3) if focus and comp else None),
+                     "focus_error_against": "focus_target" if focus_target else "subject bbox centre"}
     lights = [o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render]
     out["lights"] = [{"name": o.name, "type": o.data.type, "energy": o.data.energy,
                       "color": [round(c, 3) for c in o.data.color],

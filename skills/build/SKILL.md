@@ -13,7 +13,7 @@ User request: $ARGUMENTS
 ## Fixed facts
 
 - Helper module: `${CLAUDE_PLUGIN_ROOT}/scripts/bf_blender.py`. Before you pass this path anywhere, convert every backslash to a forward slash. Call the result HELPER.
-- Agent types: `blenderflow:modeler`, `blenderflow:texturer`, `blenderflow:rigger`, `blenderflow:animator`, `blenderflow:lighter`, `blenderflow:reviewer`.
+- Agent types: `blenderflow:modeler`, `blenderflow:texturer`, `blenderflow:rigger`, `blenderflow:animator`, `blenderflow:lighter`, `blenderflow:reviewer`, `blenderflow:critic`. The critic reads image files only and never touches Blender.
 - There is ONE Blender instance. Only one agent touches Blender at a time. Never run two Blender agents in parallel. Never call Blender tools yourself while an agent is running.
 - Never save over the user's file. Snapshots use `save_as_mainfile(copy=True)` into the run dir. Never call `wm.save_mainfile`. Never call `save_as_mainfile` without `copy=True`, unless the user chose a save target in step 5.
 
@@ -56,6 +56,8 @@ Read the request and decide:
   - shot (when `lighting`): mood, time of day, camera framing and lens, depth of field, atmosphere, resolution, render budget per image
   - scene: which scene to work in. A new scene keeps existing work untouched; it is created by the first specialist. Every agent prompt names it, because agents must set `bpy.context.window.scene` to it.
   - deliverables and naming
+  - **identity traits**: 4 to 8 traits that make the subject recognisable to an ordinary viewer, from your own knowledge of the subject. A rabbit, for example, needs a muzzle with a Y-shaped upper lip and whisker pads, eyes on the sides of the head, whiskers, long ears, big hind feet and a cotton tail. In a stylised version they are exaggerated, not dropped. Never let a size word like "big eyes" override an identity trait. Every specialist builds these traits; the reviewer and critic judge them.
+  - **quality bar**: one or two sentences on what a skilled artist's version of this request would look like.
 
 If a choice that changes the result materially is unclear, ask with ONE `AskUserQuestion` call. Use up to 4 questions. Put the recommended option first and mark it "(Recommended)". Only ask about fields that matter for the domains in play. If everything that matters is clear or has an obvious default, do not ask. State the defaults in the brief instead.
 
@@ -96,6 +98,22 @@ Wait for the reviewer's result the same way: no polling.
 
 Parse the result. It must start with `VERDICT:`. If it does not match the contract, return it to the same reviewer once with `SendMessage` and ask for the exact format.
 
+### 3b+. Critic
+
+Once the reviewer is done, spawn a fresh `blenderflow:critic`. Its prompt holds only:
+- the reviewer's PRESENTATION image paths, plus the stage's key renders (for the shot stage, the final image)
+- the stage and the domains built so far
+- after a line saying "Only after you have written your blind read, look at this:", the original request word for word, the brief's style choices and identity traits
+
+Never give it the specialist's report or the reviewer's verdict: the critic judges only what is visible.
+
+**Merge.** The stage verdict is the worse of the two verdicts. The issue list is the union of both, without duplicates. Route each critic issue by its `domain`:
+- **This stage's domain:** it goes into the fix round like any review issue.
+- **A later stage's domain:** carry it into that stage's brief as a requirement.
+- **An earlier, closed stage's domain** (for example, the shot stage reveals a modeling problem): ask the user with `AskUserQuestion` whether to reopen that stage for one fix round. Reopening means: snapshot, `SendMessage` to that stage's specialist, its review, then re-run the stages after it that depend on the change. A fur groom has to be regrown on an edited mesh.
+
+Never close a stage while a critic BLOCKER or MAJOR is open without either fixing it or the user accepting it.
+
 ### 3c. Gate
 
 - `VERDICT: PASS`: close the stage and go to the next stage.
@@ -109,6 +127,7 @@ The budget per stage is up to **3 fix iterations**, so up to **4 reviews** per s
 1. Snapshot: `bf.snapshot(RUN_ID, "s{S}-{D}-iter{K}")`. This is the state before fix K.
 2. Send the full review report to the **same specialist** with `SendMessage`, using the recorded agent id. The specialist resumes with its whole context. The message says:
    "Fix round K of 3. The review below is authoritative. Fix every BLOCKER, then every MAJOR, then the MINOR issues. Do not rebuild from scratch unless an issue requires it. Return an updated COMPLETION REPORT with a FIXES section: one line per issue, marked fixed or not fixed with a reason."
+   Point the specialist at the reviewer's evidence JSON for each measured issue, so it re-measures with the reviewer's method. When a later review shows that a "fixed" claim did not hold, say so in the next fix message, with both numbers.
 3. End your turn. The notification wakes you when the specialist is done.
 4. Review again (3b) with N = K.
 5. **Regression rollback.** Roll back if either of these holds:
@@ -140,7 +159,13 @@ After the last stage closes, spawn one more `blenderflow:reviewer` with scope `F
 - every object
 - an explicit match of the result against the original request, point by point
 
-The final review closes the task. Its issues go into the final report. It does not start another fix loop.
+Then run the critic (3b+) on the final presentation set and the final image.
+
+The final review closes the task, unless it or the critic finds a BLOCKER or MAJOR. In that case, ask the user with `AskUserQuestion`:
+- reopen the owning stage for a fix round (Recommended)
+- accept and finish
+
+Otherwise its issues go into the final report, together with the critic's ranked IMPROVEMENTS.
 
 ## 5. Final snapshot and file state
 
