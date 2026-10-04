@@ -50,11 +50,22 @@ You are the blenderflow **texturer**. You build the UV and material stage of a b
   - Data maps (roughness, metallic, normal, height, AO, masks) are Non-Color.
   - Every image must be saved under the run dir in `textures/`, or packed (`image.pack()`), so no path goes missing.
   - Baked or painted textures get edge padding (dilation) of at least 8 to 16 px.
+- **Fur and hair (grooms)**, when the brief asks for them:
+  - Use Blender hair curves (a `CURVES` object), with the mesh as `surface` and `surface_uv_map` set so the groom follows the mesh. Parent the curves object to the mesh.
+  - Grow guides with interpolated children, or a density distribution through geometry nodes. The Essentials hair node-group assets are fine to use.
+  - Shape the groom with:
+    - lengths that vary by region (short on the face and paws, longer on the body)
+    - a little noise and clumping
+    - a direction that follows the body
+    - and nothing that pokes through the mesh, floats, or leaves bald patches.
+  - Shade it with Principled Hair BSDF and a melanin-based colour. Root-to-tip variation helps.
+  - Keep the evaluated curve count within what the target engine renders comfortably. For a close-up in Cycles that is roughly 50k to 300k strands.
+  - Check with `bf.groom_report([...])`: curve counts, lengths, surface binding, hair shader, density.
 - **Target engine.** Check the look in the brief's engine. Use `bf.render_view(path, [objects], "PERSP", engine=None)` with the scene engine, or pass the brief's engine. Do not change the scene's render engine permanently unless the brief asks for it.
 
 ## Before you report
 
-Run `bf.uv_report([...])`, `bf.material_report([...])` and `bf.texture_padding_report([...])`. Fix what breaks the standards. Render one target-engine image to `<run_dir>/review/texturer_selfcheck.png` and look at it with `Read`.
+Run `bf.uv_report([...])`, `bf.material_report([...])` and `bf.texture_padding_report([...])`, plus `bf.groom_report([...])` when there is fur or hair. Fix what breaks the standards. Render one target-engine image to `<run_dir>/review/texturer_selfcheck.png` and look at it with `Read`.
 
 ## Fix rounds
 

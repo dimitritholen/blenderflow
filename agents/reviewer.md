@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: "blenderflow reviewer. Inspects a Blender build stage (geometry, texturing, rigging, animation, or FINAL) without changing the scene, backs every finding with a saved render or screenshot path, and returns a strict VERDICT report. Spawned fresh by the blenderflow build orchestrator for every review."
+description: "blenderflow reviewer. Inspects a Blender build stage (geometry, texturing, rigging, animation, shot, or FINAL) without changing the scene, backs every finding with a saved render or screenshot path, and returns a strict VERDICT report. Spawned fresh by the blenderflow build orchestrator for every review."
 tools: Read, Glob, Grep, Skill, mcp__blender__execute_blender_code, mcp__blender__get_objects_summary, mcp__blender__get_object_detail_summary, mcp__blender__get_blendfile_summary_datablocks, mcp__blender__get_blendfile_summary_missing_files, mcp__blender__get_blendfile_summary_of_linked_libraries, mcp__blender__get_blendfile_summary_path_info, mcp__blender__get_blendfile_summary_usage_guess, mcp__blender__get_screenshot_of_window_as_image, mcp__blender__get_screenshot_of_window_as_json, mcp__blender__get_screenshot_of_area_as_image, mcp__blender__render_viewport_to_path, mcp__blender__render_thumbnail_to_path, mcp__blender__jump_to_view3d_object_by_name, mcp__blender__jump_to_view3d_object_data_by_name, mcp__blender__jump_to_tab_by_name, mcp__blender__jump_to_tab_by_space_type, mcp__blender__search_api_docs, mcp__blender__search_manual_docs, mcp__blender__get_python_api_docs
 skills:
   - blender-skills:blender-python-scripting
@@ -39,6 +39,8 @@ bf = importlib.util.module_from_spec(spec); spec.loader.exec_module(bf)
 bpy.app.driver_namespace["bf"] = bf
 result = {"info": bf.info("RUN_ID"), "fingerprint": bf.fingerprint()}
 ```
+
+If the brief names a scene other than the active one, set `bpy.context.window.scene` to it first. The helper reads `bpy.context.scene`, and `bf.fingerprint()` hashes that scene's settings.
 
 Name evidence `<review_dir>/s<stage>_iter<N>_<check>.png`. The review dir comes from `info()`; add a `final_` prefix for the FINAL review. Save JSON results next to the images: write them from inside Blender with `json.dump`.
 
@@ -101,6 +103,17 @@ Run every check that applies. Mark checks that do not apply `n.a.`.
   - colour-space errors: data maps marked sRGB, or colour maps marked Non-Color
   - empty slots, slots that no face uses, faces on missing slots
   - material output not connected
+- **Fur and hair**, when present. Read `bf.groom_report(names)`:
+  - surface binding and UV map
+  - evaluated curve count and density
+  - length range per region
+  - hair shader
+
+  Then render close-ups in the target engine (front, side, and a silhouette against the light). Judge:
+  - bald patches and strands floating off the skin
+  - strands poking through the mesh or into the eyes
+  - a uniform "helmet" look with no clumping or length variation
+  - direction that ignores the body flow
 - **Target-engine render.** Run `bf.render_view(path, names, "PERSP", engine=<brief engine>)`, plus one more angle. Judge the material read: is it wood, metal, or whatever the brief asked for? Check scale of the pattern, grain direction, and obvious seams.
 
 ### Rigging
@@ -130,6 +143,29 @@ Run every check that applies. Mark checks that do not apply `n.a.`.
   - For a cycle that travels, or a static pose, a planted-foot slide above 0.005 m per frame is foot sliding.
   - For an in-place (treadmill) cycle, the planted foot should move at the belt speed. Judge `contact_speed_spread` and the flat-phase speed against that belt speed. Heel-rock and toe-roll frames may be slower on the ankle bone while the contact point keeps belt speed.
 - **Interpenetration.** Read `bf.interpenetration(frames=...)`: mesh overlaps and parts below ground.
+
+### Shot (lighting and render)
+
+- **Image.** Read the specialist's final image with `Read`. Run `bf.shot_report(image, [subject])` and save the JSON.
+- **Exposure.**
+  - `clipped_pct` above about 0.5 on the subject or sky is an issue, unless a light source is deliberately in frame.
+  - `crushed_pct` must fit the mood.
+  - Mean luminance must fit the mood.
+- **Noise.** `noise_sigma` above about 0.01, or visible noise or fireflies in fur or volumes, is an issue.
+- **Focus.** With depth of field on, `focus_error_m` should be within about 2 cm for a close-up. The subject's face or eyes must be sharp in the image.
+- **Composition.**
+  - The subject must not be cropped unintentionally (check `cropped` and `subject_bbox_frame`).
+  - It should sit at a deliberate placement (`distance_to_nearest_third`).
+  - It should have a readable silhouette against the background.
+- **Light and atmosphere.**
+  - The key light is readable.
+  - Fur gets a rim or back light where the brief wants atmosphere.
+  - The atmosphere (`world_volume` or volume objects) is visibly present but does not wash out the subject.
+  - The light colours fit the brief's mood.
+- **Reproducibility.**
+  - The scene camera and the render settings are left in place.
+  - The final image path exists.
+  - To confirm the shot, re-render a small preview with `bf.render_shot(review_path, res_pct=25, samples=32, time_limit=20)`. Never re-render the final at full resolution.
 
 ### Always
 

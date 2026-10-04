@@ -1,6 +1,6 @@
 ---
 name: build
-description: Orchestrate a multi-agent Blender build with review and fix loops. Analyses the request, asks about unclear scope, then chains the blenderflow specialists (modeler, then texturer, then rigger, then animator). Each stage is reviewed with saved screenshot/render evidence and fixed up to 3 times before the next stage starts. Use when the user asks blenderflow to model, texture, rig or animate something in the running Blender, or wants a reviewed multi-agent Blender build.
+description: Orchestrate a multi-agent Blender build with review and fix loops. Analyses the request, asks about unclear scope, then chains the blenderflow specialists (modeler, then texturer, then rigger, then animator, then lighter). Each stage is reviewed with saved screenshot/render evidence and fixed up to 3 times before the next stage starts. Use when the user asks blenderflow to model, texture, groom, rig, animate, light or render something in the running Blender, or wants a reviewed multi-agent Blender build.
 argument-hint: "<what to build in Blender>"
 ---
 
@@ -13,7 +13,7 @@ User request: $ARGUMENTS
 ## Fixed facts
 
 - Helper module: `${CLAUDE_PLUGIN_ROOT}/scripts/bf_blender.py`. Before you pass this path anywhere, convert every backslash to a forward slash. Call the result HELPER.
-- Agent types: `blenderflow:modeler`, `blenderflow:texturer`, `blenderflow:rigger`, `blenderflow:animator`, `blenderflow:reviewer`.
+- Agent types: `blenderflow:modeler`, `blenderflow:texturer`, `blenderflow:rigger`, `blenderflow:animator`, `blenderflow:lighter`, `blenderflow:reviewer`.
 - There is ONE Blender instance. Only one agent touches Blender at a time. Never run two Blender agents in parallel. Never call Blender tools yourself while an agent is running.
 - Never save over the user's file. Snapshots use `save_as_mainfile(copy=True)` into the run dir. Never call `wm.save_mainfile`. Never call `save_as_mainfile` without `copy=True`, unless the user chose a save target in step 5.
 
@@ -40,7 +40,10 @@ result = bf.info("RUN_ID")
 
 Read the request and decide:
 
-- **Domains needed**, from `modeling`, `texturing`, `rigging`, `animation`. A material or texture request on an object that does not exist yet also needs `modeling`. Rigging and animation of something that does not exist yet also need `modeling`.
+- **Domains needed**, from `modeling`, `texturing`, `rigging`, `animation`, `lighting`.
+  - A material or texture request on an object that does not exist yet also needs `modeling`. Rigging and animation of something that does not exist yet also need `modeling`.
+  - Fur and hair grooms belong to `texturing`.
+  - A request for a render, a shot, a mood, lighting or atmosphere needs `lighting`.
 - **Brief fields**. Fill each from the request or from the scene. Mark each one as given, inferred, or default:
   - subject and scope: what objects, which parts, what is out of scope
   - style: low-poly, stylised, realistic
@@ -50,6 +53,8 @@ Read the request and decide:
   - texturing approach: procedural, or image textures plus resolution
   - rig type, and game or film constraints such as at most 4 influences
   - animation: length, fps, loop or not, frame range
+  - shot (when `lighting`): mood, time of day, camera framing and lens, depth of field, atmosphere, resolution, render budget per image
+  - scene: which scene to work in. A new scene keeps existing work untouched; it is created by the first specialist. Every agent prompt names it, because agents must set `bpy.context.window.scene` to it.
   - deliverables and naming
 
 If a choice that changes the result materially is unclear, ask with ONE `AskUserQuestion` call. Use up to 4 questions. Put the recommended option first and mark it "(Recommended)". Only ask about fields that matter for the domains in play. If everything that matters is clear or has an obvious default, do not ask. State the defaults in the brief instead.
@@ -58,7 +63,7 @@ Write the brief to `<run_dir>/brief.md` with the Write tool. Use the run dir fro
 
 ## 3. Stage loop
 
-Stages always run in this order, skipping domains not needed: **modeler, then texturer, then rigger, then animator**. A stage starts only after the previous stage has closed.
+Stages always run in this order, skipping domains not needed: **modeler, then texturer, then rigger, then animator, then lighter**. A stage starts only after the previous stage has closed.
 
 For each stage `S` (1-based) with domain `D`:
 

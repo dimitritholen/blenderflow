@@ -2,7 +2,7 @@
 
 A Claude Code plugin that runs a multi-agent **build → review → fix** loop against a running Blender.
 
-You describe what you want ("Model a low-poly wooden chair and give it a wood material"). The orchestrator works out which specialists the job needs and runs them as a chain: modeler, then texturer, then rigger, then animator. After each stage, a separate reviewer inspects the result. It saves a render or viewport capture for every finding and returns a strict verdict. On `FAIL` or `PASS_WITH_ISSUES`, the same specialist gets the report and fixes its work, up to three times per stage. A final review closes the task.
+You describe what you want ("Model a low-poly wooden chair and give it a wood material"). The orchestrator works out which specialists the job needs and runs them as a chain: modeler, then texturer, then rigger, then animator, then lighter. After each stage, a separate reviewer inspects the result. It saves a render or viewport capture for every finding and returns a strict verdict. On `FAIL` or `PASS_WITH_ISSUES`, the same specialist gets the report and fixes its work, up to three times per stage. A final review closes the task.
 
 ## How it works
 
@@ -10,9 +10,10 @@ You describe what you want ("Model a low-poly wooden chair and give it a wood ma
 | --- | --- |
 | `skills/build` (`/blenderflow:build`) | The orchestrator. It runs in your main session because subagents cannot spawn subagents. It asks about unclear scope (style, poly budget, engine, animation length) in one `AskUserQuestion` round. Then it writes a brief, snapshots the scene, spawns specialists and reviewers one at a time, gates on the verdict, and reports. |
 | `agents/modeler.md` | Geometry: real-world scale, applied transforms, origins, clean manifold topology, poly budget. |
-| `agents/texturer.md` | UVs and materials: margins, no overlap, low stretch, correct colour spaces, slot assignment, a look-check in the target engine. |
+| `agents/texturer.md` | UVs, materials and fur/hair grooms: margins, no overlap, low stretch, correct colour spaces, slot assignment, hair curves bound to the surface, a look-check in the target engine. |
 | `agents/rigger.md` | Armature, weights, IK/FK, deformation at extreme poses. |
 | `agents/animator.md` | Keyframes: frame range and fps, clean F-curves, planted feet, loops. |
+| `agents/lighter.md` | The shot: camera, lights, world and volumetric atmosphere, colour management, render settings, and the final render, with exposure, noise, focus and composition targets. |
 | `agents/reviewer.md` | Read-only inspection. It returns the verdict contract below, with an evidence path on every issue. |
 | `scripts/bf_blender.py` | A helper that agents load into Blender through `execute_blender_code`. It handles snapshots and rollback, deterministic renders from temporary cameras, viewport captures (wireframe, face orientation), and numeric checks for meshes, UVs, materials, rigs and animation. `topology_report` checks deformation topology: edge rings and poles per joint (from the rig, or from given joint positions before rigging), quad ratio, valence, non-planar and skinny faces, density spread and self-intersection. It also provides a scene fingerprint, so the reviewer can prove it changed nothing, and cleanup of temporary review objects. |
 
@@ -114,6 +115,7 @@ Other examples:
 ```
 /blenderflow:build Model a stylised treasure chest, texture it with painted wood and iron bands, rig the lid and animate it opening over 2 seconds
 /blenderflow:build Rig the existing "Robot" mesh with IK legs
+/blenderflow:build Model a fluffy rabbit with fur, then render an atmospheric shot
 ```
 
 Everything a run writes goes under `<os temp dir>/blenderflow/<run id>/`:

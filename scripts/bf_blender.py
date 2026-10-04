@@ -1312,6 +1312,200 @@ def sample_frames(n=6):
 
 
 # --------------------------------------------------------------------------
+# fur / grooming
+# --------------------------------------------------------------------------
+
+def groom_report(names=None):
+    """Hair-curve objects: counts, lengths, surface binding, material, density."""
+    scene = bpy.context.scene
+    obs = [bpy.data.objects[n] for n in names] if names else [o for o in scene.objects if o.type == 'CURVES']
+    dg = bpy.context.evaluated_depsgraph_get()
+    out = []
+    for ob in obs:
+        if ob.type != 'CURVES':
+            out.append({"object": ob.name, "error": f"type {ob.type}, expected CURVES"})
+            continue
+        cv = ob.data
+        ev = ob.evaluated_get(dg).data
+        # evaluated curves include generated children from geometry-node modifiers
+        lens = []
+        pos = ev.attributes.get("position")
+        if pos is not None and len(ev.curves):
+            co = [tuple(p.vector) for p in pos.data]
+            for c in ev.curves:
+                pts = co[c.first_point_index:c.first_point_index + c.points_length]
+                lens.append(sum(((pts[i + 1][0] - pts[i][0]) ** 2 + (pts[i + 1][1] - pts[i][1]) ** 2 +
+                                 (pts[i + 1][2] - pts[i][2]) ** 2) ** 0.5 for i in range(len(pts) - 1)))
+        lens.sort()
+        surf = cv.surface
+        area = None
+        if surf and surf.type == 'MESH':
+            mw = surf.matrix_world
+            area = sum((mw.to_3x3() @ p.normal * p.area).length for p in surf.data.polygons)
+        mats = [s.material.name if s.material else None for s in ob.material_slots]
+        out.append({
+            "object": ob.name,
+            "guide_curves": len(cv.curves), "evaluated_curves": len(ev.curves),
+            "points_per_curve_mean": round(len(ev.points) / max(len(ev.curves), 1), 2),
+            "length_m": {"min": round(lens[0], 4), "median": round(lens[len(lens) // 2], 4),
+                         "max": round(lens[-1], 4)} if lens else None,
+            "surface": surf.name if surf else None, "surface_uv_map": cv.surface_uv_map or None,
+            "parent": ob.parent.name if ob.parent else None,
+            "modifiers": [f"{m.type}:{m.name}" + (f"[{m.node_group.name}]" if getattr(m, "node_group", None) else "")
+                          for m in ob.modifiers],
+            "materials": mats,
+            "hair_shader": any(s.material and s.material.node_tree and any(
+                n.type in ('BSDF_HAIR_PRINCIPLED', 'BSDF_HAIR') for n in s.material.node_tree.nodes)
+                for s in ob.material_slots),
+            "density_per_cm2": round(len(ev.curves) / (area * 1e4), 2) if area else None,
+            "hide_render": ob.hide_render,
+        })
+    return out
+
+
+# --------------------------------------------------------------------------
+# shot: camera, lighting, render
+# --------------------------------------------------------------------------
+
+def render_shot(path, res_pct=None, samples=None, time_limit=None):
+    """Render the scene through its own camera to path (PNG).
+
+    res_pct / samples / time_limit override for this render only and are restored.
+    Use a small res_pct and a time_limit for previews so one call stays short.
+    """
+    scene = bpy.context.scene
+    r = scene.render
+    if scene.camera is None:
+        raise RuntimeError("scene has no camera")
+    saved = (r.resolution_percentage, r.filepath, r.image_settings.file_format,
+             scene.cycles.samples if hasattr(scene, "cycles") else None,
+             scene.cycles.time_limit if hasattr(scene, "cycles") else None,
+             scene.eevee.taa_render_samples)
+    try:
+        if res_pct:
+            r.resolution_percentage = res_pct
+        if samples:
+            if r.engine == 'CYCLES':
+                scene.cycles.samples = samples
+            else:
+                scene.eevee.taa_render_samples = samples
+        if time_limit and r.engine == 'CYCLES':
+            scene.cycles.time_limit = time_limit
+        r.image_settings.file_format = 'PNG'
+        r.filepath = path
+        t = time.time()
+        bpy.ops.render.render(write_still=True)
+        return {"path": _p(path), "seconds": round(time.time() - t, 1), "engine": r.engine,
+                "resolution": [r.resolution_x * r.resolution_percentage // 100,
+                               r.resolution_y * r.resolution_percentage // 100]}
+    finally:
+        r.resolution_percentage, r.filepath, r.image_settings.file_format = saved[0], saved[1], saved[2]
+        if saved[3] is not None:
+            scene.cycles.samples, scene.cycles.time_limit = saved[3], saved[4]
+        scene.eevee.taa_render_samples = saved[5]
+
+
+def _image_stats(path):
+    import numpy as np
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        w, h = img.size
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+    finally:
+        bpy.data.images.remove(img)
+    px = px.reshape(h, w, 4)[:, :, :3]
+    lum = 0.2126 * px[:, :, 0] + 0.7152 * px[:, :, 1] + 0.0722 * px[:, :, 2]
+    # Immerkaer's fast noise estimate on the luminance
+    k = (lum[:-2, :-2] - 2 * lum[:-2, 1:-1] + lum[:-2, 2:]
+         - 2 * lum[1:-1, :-2] + 4 * lum[1:-1, 1:-1] - 2 * lum[1:-1, 2:]
+         + lum[2:, :-2] - 2 * lum[2:, 1:-1] + lum[2:, 2:])
+    sigma = float(np.sqrt(np.pi / 2) * np.abs(k).sum() / (6 * (w - 2) * (h - 2)))
+    hist = np.histogram(lum, bins=10, range=(0, 1))[0]
+    return {
+        "size": [w, h],
+        "mean_luminance": round(float(lum.mean()), 4),
+        "clipped_pct": round(float((px.max(axis=2) >= 0.995).mean() * 100), 3),
+        "crushed_pct": round(float((lum <= 0.005).mean() * 100), 3),
+        "p1_p99_luminance": [round(float(np.percentile(lum, 1)), 4), round(float(np.percentile(lum, 99)), 4)],
+        "luminance_histogram_10": [int(x) for x in hist],
+        "noise_sigma": round(sigma, 5),
+    }
+
+
+def shot_report(image_path, names=None):
+    """Judge a final shot: exposure and noise from the image, plus composition,
+    focus, lighting, atmosphere and render settings from the scene."""
+    from bpy_extras.object_utils import world_to_camera_view
+    scene = bpy.context.scene
+    cam = scene.camera
+    out = {"image": _image_stats(image_path), "scene": scene.name, "engine": scene.render.engine}
+    r = scene.render
+    out["render"] = {"resolution": [r.resolution_x, r.resolution_y, r.resolution_percentage],
+                     "film_transparent": r.film_transparent,
+                     "view_transform": scene.view_settings.view_transform, "look": scene.view_settings.look,
+                     "exposure": scene.view_settings.exposure}
+    if r.engine == 'CYCLES':
+        c = scene.cycles
+        out["render"].update({"samples": c.samples, "adaptive": c.use_adaptive_sampling,
+                              "denoise": c.use_denoising, "time_limit": c.time_limit,
+                              "volume_step_rate": getattr(c, "volume_step_rate", None)})
+    if cam is None:
+        out["camera"] = "missing"
+        return out
+    cd = cam.data
+    subj = _objects(names) if names else []
+    comp = None
+    if subj:
+        center, radius, mn, mx = _world_bbox(subj)
+        p = world_to_camera_view(scene, cam, center)
+        corners = [world_to_camera_view(scene, cam, Vector((x, y, z)))
+                   for x in (mn.x, mx.x) for y in (mn.y, mx.y) for z in (mn.z, mx.z)]
+        fx = [c.x for c in corners]
+        fy = [c.y for c in corners]
+        thirds = min(((p.x - tx) ** 2 + (p.y - ty) ** 2) ** 0.5 for tx in (1 / 3, 2 / 3) for ty in (1 / 3, 2 / 3))
+        dist = (center - cam.matrix_world.translation).length
+        comp = {"subject_center_frame": [round(p.x, 3), round(p.y, 3)], "in_front": p.z > 0,
+                "subject_bbox_frame": [round(min(fx), 3), round(min(fy), 3), round(max(fx), 3), round(max(fy), 3)],
+                "subject_height_fraction": round(max(fy) - min(fy), 3),
+                "cropped": min(fx) < 0 or min(fy) < 0 or max(fx) > 1 or max(fy) > 1,
+                "distance_to_nearest_third": round(thirds, 3), "camera_to_subject_m": round(dist, 3)}
+        out["composition"] = comp
+    dof = cd.dof
+    focus = None
+    if dof.use_dof:
+        if dof.focus_object:
+            focus = (dof.focus_object.matrix_world.translation - cam.matrix_world.translation).length
+        else:
+            focus = dof.focus_distance
+    out["camera"] = {"name": cam.name, "lens_mm": cd.lens, "sensor_mm": cd.sensor_width, "type": cd.type,
+                     "dof": dof.use_dof, "fstop": dof.aperture_fstop if dof.use_dof else None,
+                     "focus_object": dof.focus_object.name if dof.use_dof and dof.focus_object else None,
+                     "focus_distance_m": round(focus, 3) if focus else None,
+                     "focus_error_m": round(abs(focus - comp["camera_to_subject_m"]), 3) if focus and comp else None}
+    lights = [o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render]
+    out["lights"] = [{"name": o.name, "type": o.data.type, "energy": o.data.energy,
+                      "color": [round(c, 3) for c in o.data.color],
+                      "volume_factor": getattr(o.data, "volume_factor", None)} for o in lights]
+    emissive = [o.name for o in scene.objects if o.type == 'MESH' and any(
+        s.material and s.material.node_tree and any(n.type == 'EMISSION' or (
+            n.type == 'BSDF_PRINCIPLED' and n.inputs['Emission Strength'].default_value > 0)
+            for n in s.material.node_tree.nodes) for s in o.material_slots)]
+    out["emissive_meshes"] = emissive
+    w = scene.world
+    wv = None
+    if w and w.node_tree:
+        outn = next((n for n in w.node_tree.nodes if n.type == 'OUTPUT_WORLD'), None)
+        wv = bool(outn and outn.inputs['Volume'].is_linked)
+    vol_objs = [o.name for o in scene.objects if o.type == 'VOLUME' or (o.type == 'MESH' and any(
+        s.material and s.material.node_tree and any(
+            n.type == 'OUTPUT_MATERIAL' and n.inputs['Volume'].is_linked for n in s.material.node_tree.nodes)
+        for s in o.material_slots))]
+    out["atmosphere"] = {"world": w.name if w else None, "world_volume": wv, "volume_objects": vol_objs}
+    return out
+
+
+# --------------------------------------------------------------------------
 # cleanup
 # --------------------------------------------------------------------------
 
