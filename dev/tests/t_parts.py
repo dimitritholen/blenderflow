@@ -39,3 +39,10 @@ print(json.dumps(bfm.geometry_checks(RUN,["Stool","Stool_knob","Inner"],"g3")))
 s=bfm.step_sheet(RUN,"parts",["Stool","Stool_knob"]); print(s["caption"])
 print(json.dumps(bf.silhouette_sheet(RUN,"gate",["Stool"])["caption"]))
 ps=bf.presentation_set(RUN,"p",["Stool"],engine="BLENDER_WORKBENCH"); print(ps["captions"]["views"])
+pr=bfm.proportions(RUN,["Stool","Stool_knob"]); print(pr["text"])
+legs=next(r for r in pr["parts"] if r["part"]=="legs")
+assert legs["planned_frac_xyz"][2]==round(0.4/0.45,3), legs
+assert abs(legs["model_frac_xyz"][2]-round(0.24/0.45,3))<0.01, legs  # shortened legs show as shorter
+knob=next(r for r in pr["parts"] if r["part"]=="knob"); assert knob["model_frac_xyz"]==knob["planned_frac_xyz"], knob  # untouched part unchanged
+assert [r["part"] for r in pr["parts"]]==["knob","legs"]
+print("proportions OK")

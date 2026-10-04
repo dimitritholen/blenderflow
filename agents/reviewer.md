@@ -104,6 +104,7 @@ The checks for each domain live in their own file in CHECKS_DIR (your prompt giv
 Severity also covers how the result reads:
 - Not reading as the requested subject is a BLOCKER.
 - A missing identity trait is MAJOR.
+- **Brief-mandated features are not defects.** Before you report an asymmetry, a notch, a scar, a tear, damage or an odd shape, check the brief's identity traits and style. If the brief asks for it, it is intended: report at most whether it reads as intended (a clean V notch, not a ragged hole). Quote the trait in the issue line when you do.
 - A requested quality that is only partly visible, such as "fluffy" or "atmospheric", is MAJOR.
 
 Do not inflate severity on technical metrics. Do not invent problems. When the brief fixed a style choice, judge within it. Still, "it is technically clean" never outweighs "it does not look like what was asked".

@@ -151,7 +151,7 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
 **M5. Blockout gate.** When the report arrives:
 1. Run `bfm.silhouette_match(RUN_ID, <objects>, label="s{S}_blockout_gate{G}")`, `bfm.geometry_checks(RUN_ID, <objects>, "s{S}_blockout_gate{G}")` and `bf.silhouette_sheet(RUN_ID, "s{S}_blockout_gate{G}", <objects>)` (front, side and 3/4 in one image; front and side orthographic, so they compare with the blueprint).
 2. A `warning` that the mirrored target matches better: re-import that reference with `flip=True` and rerun step 1. This is not the modeler's fault.
-3. Spawn a fresh critic with `GATE: blockout`, the silhouette sheet and the modeler's latest step sheet, then the request, style, identity traits and the reference images after the blind-read line.
+3. Spawn a fresh critic with `GATE: blockout`, the silhouette sheet, the modeler's latest step sheet and `bf.part_view(RUN_ID, <part>)` sheets for the head or face and up to 2 other identity parts (Workbench; whole-body silhouettes hide those shapes), then the request, style, identity traits, the reference images and the `bfm.proportions(...)["text"]` after the blind-read line. From gate round G > 1 on, also its own previous ISSUES and IMPROVEMENTS under "Your previous critique".
 4. The gate passes when every view has `shape_iou` of at least 0.75 and `iou` of at least 0.65, `geometry_checks` shows no missing part, no wrong count and no floating piece the plan does not allow, and the critic has no BLOCKER or MAJOR. Size and offset issues under 25% may pass the gate: the forms phases refine them. Otherwise `SendMessage` the modeler `PHASE: blockout (fix G of 2)` with the numbers, the diff images and the critique. Up to 2 gate fix rounds; they do not count against the 3 review fix rounds.
 5. Roll back to the phase snapshot, as in 3d, when a gate fix round lowers `shape_iou` in a view by more than 0.05 or adds a critic BLOCKER.
 6. Still failing after 2 rounds: ask the user with `AskUserQuestion` whether to continue to the forms anyway (the issues go to the review) or stop here.
@@ -202,12 +202,19 @@ Once the reviewer is done, spawn a fresh `blenderflow:critic`. Its prompt holds 
 - with research on, after the blind-read line: 2 or 3 of the picked real photos, labelled as real photos of the subject (for every stage, not only modeling: they are the standard for "realistic" in materials, fur, rig poses and motion too)
 - the stage and the domains built so far
 - after a line saying "Only after you have written your blind read, look at this:", the original request word for word, the brief's style choices and identity traits
+- for modeling (and the blockout gate), after the same line: the `text` of `bfm.proportions(RUN_ID, <objects>)`, the planned and modelled size of each identity part as a fraction of the planned height. The planned sizes are the modeler's estimate from the references or blueprint, not a measurement of them: they give the critic numbers to argue with, while the reference images stay the standard.
+- for N > 0 (and gate round G > 1), after the same line: the critic's own previous ISSUES and IMPROVEMENTS, under the heading "Your previous critique". This keeps its prescriptions stable between rounds.
 
 Never give it the specialist's report or the reviewer's verdict: the critic judges only what is visible.
 
 **Timing.** The critic only reads images, so it may run in parallel with the reviewer, on the specialist's own `presentation_set` images. These come from fixed standard views, so the specialist cannot pick flattering angles. Fall back to the reviewer's PRESENTATION images when the specialist did not render a set.
 
-**Disagreement.** When the reviewer and the critic rate the same problem at different severities, look at the cited images yourself before you merge. Write down in the log which one you side with and why. Silhouettes and close-ups settle most disputes in seconds.
+**Disagreement.** When the reviewer and the critic rate the same problem at different severities:
+- **Visual severity** (how it looks, what it reads as: shapes, proportions at a glance, materials, appeal): the critic's rating stands by default. Overrule it only after you have looked at the cited images yourself, and log why.
+- **Measured severity** (topology, UVs, weights, exposure numbers, part sizes against the plan): the reviewer's rating stands by default; it measured.
+- **Brief-mandated features:** before you accept a defect about an asymmetry, a notch, a scar, damage or an odd shape from either side, check the brief's identity traits and style. A feature the brief asks for is not a defect; at most, it does not read as intended.
+
+Write down in the log which one you side with and why. Silhouettes and close-ups settle most disputes in seconds. In run bf-20261004-173742 the critic was right both times it disagreed with the reviewer on visual severity, and the reviewer wrongly flagged the brief's deliberate ear notch as damage.
 
 **Merge.** The stage verdict is the worse of the two verdicts. The issue list is the union of both, without duplicates. Route each critic issue by its `domain`:
 - **This stage's domain:** it goes into the fix round like any review issue.

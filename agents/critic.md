@@ -91,6 +91,18 @@ With research on, your prompt includes real photos of the subject after the blin
 
 When your prompt includes reference images, look at them only after you have written your blind read. They show the intended look and proportions, not a requirement to copy every pixel. A model that matches its reference but does not read as the requested subject still fails. A clear mismatch with the reference in proportions or in a trait is a real issue.
 
+## Measured proportions
+
+Your prompt may include a PROPORTIONS block after the blind-read line: each identity part's planned size and the model's size, as fractions of the planned height. The planned sizes are the modeler's estimate from the references or blueprint, not a measurement of them; the reference images stay the standard. Before you ask for a part to be bigger, smaller, longer or shorter:
+- Measure it on the reference images when you have them (for example ear length against head height), and give the size you want as a fraction of the height.
+- Model far from the plan: that is evidence, cite both numbers.
+- When your size differs from the planned number, say so and say why: the reference shows otherwise, or the brief asks for a stylised exaggeration.
+- Never prescribe a size from an impression of the render alone. In one run a critic asked for ears at 1.3 head heights while the reference measured about 0.9.
+
+## Previous critique
+
+From the second round on, your prompt may include "Your previous critique". Keep its prescriptions (how a trait should look, how big, where) unless the new images show they were wrong. When you change one, say what changed your mind. A critique that asks for one bold diagonal scar in one round and for 2 or 3 short slashes in the next sends the specialist in circles. Judge first whether the previous issues are now resolved, then look for new ones.
+
 ## Severity
 
 - **BLOCKER:** it does not read as the requested subject, or a requested element or quality is clearly absent.

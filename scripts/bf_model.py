@@ -1892,6 +1892,41 @@ def part_match(run_id, names, label="parts", size_tol=0.15):
     return out
 
 
+def proportions(run_id, names, parts=None, label="proportions"):
+    """Planned and modelled size of each part as a fraction of the planned height, for the critic.
+
+    Both are divided by the PLANNED height (models are built at real size), so one wrong part
+    never shifts the others' numbers; the text also states both subject heights, so an overall
+    scale error still shows. parts: default the parts named in the plan's identity_traits.
+    Returns rows and ``text``, a few lines to paste into the critic's prompt.
+    """
+    plan = _load_plan(run_id)
+    if parts is None:
+        parts = sorted({p for ps in plan.get("identity_traits", {}).values() for p in ps})
+    pm = part_match(run_id, names, label=f"{label}_parts")
+    by_part = {r["part"]: r for r in pm["parts"]}
+    want_h = plan["dimensions_m"]["height"]
+    _, _, mn, mx = _bf()._world_bbox(_bf()._objects(names))
+    have_h = (mx - mn).z or want_h
+    rows, lines = [], []
+    for name in parts:
+        r = by_part.get(name)
+        if r is None:
+            continue
+        row = {"part": name, "planned_frac_xyz": [round(v / want_h, 3) for v in r["planned_size_m"]]}
+        if "size_m" in r:
+            row["model_frac_xyz"] = [round(v / want_h, 3) for v in r["size_m"]]
+        rows.append(row)
+        model = (" ".join(f"{a}={v}" for a, v in zip("xyz", row["model_frac_xyz"]))
+                 if "model_frac_xyz" in row else "missing")
+        lines.append(f"- {name}: planned " + " ".join(f"{a}={v}" for a, v in zip("xyz", row["planned_frac_xyz"]))
+                     + f"; model {model}")
+    text = (f"PROPORTIONS (part size as a fraction of the planned height {want_h} m; the model is "
+            f"{round(have_h, 3)} m tall. 'planned' is the modeler's plan, estimated from the references or "
+            f"blueprint, not a measurement of them; x = width, y = depth, z = height):\n" + "\n".join(lines))
+    return {"parts": rows, "text": text, "subject_height_m": {"planned": want_h, "model": round(have_h, 4)}}
+
+
 def geometry_checks(run_id, names, label="geo"):
     """part_match plus connectivity in one call, compact: what a gate or review needs."""
     pm = part_match(run_id, names, label=f"{label}_parts")
