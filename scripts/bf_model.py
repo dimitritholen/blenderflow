@@ -1284,7 +1284,73 @@ def _fill_small_holes(mask, max_frac=0.004):
     return filled
 
 
-def _image_mask(px, threshold=0.15):
+def _runs(row):
+    """(start, end) of every run of True in a 1D boolean array, end exclusive."""
+    d = np.diff(np.concatenate(([0], row.astype(np.int8), [0])))
+    return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
+
+
+def _run_lengths(m):
+    """For every True pixel, the length of the horizontal run it sits in (0 elsewhere)."""
+    out = np.zeros(m.shape, dtype=np.int32)
+    for y in range(m.shape[0]):
+        for s0, e0 in _runs(m[y]):
+            out[y, s0:e0] = e0 - s0
+    return out
+
+
+def _box_any(m, r, axis):
+    """True where any pixel within r along ``axis`` is True (a 1D box dilation)."""
+    pad = [(r + 1, r) if a == axis else (0, 0) for a in (0, 1)]
+    c = np.cumsum(np.pad(m.astype(np.int32), pad), axis=axis)
+    n = m.shape[axis]
+    hi = np.take(c, np.arange(2 * r + 1, 2 * r + 1 + n), axis=axis)
+    lo = np.take(c, np.arange(0, n), axis=axis)
+    return hi - lo > 0
+
+
+def _remove_lines(mask, step=1, min_frac=0.12):
+    """Drop thin straight lines (panel frames, grid lines, rules) from a figure mask.
+
+    A track is a long run along one axis (at least min_frac of that dimension,
+    after closing 1-2 px gaps so dashed lines count); its thin stretches (the
+    mask is thin across them) are line candidates. A figure crossing a frame
+    line (an ear tip, a boot) is thick there, so it is never a candidate. The
+    candidates of a track are removed when any thin stretch has a free end, one
+    that runs into background or a corner instead of a solid part: a frame or
+    ground line. A thin part held at both ends by solid parts (a lamp pole
+    between base and shade, a chair leg) stays.
+    """
+    thin = max(2, int(math.ceil(6 / step)))
+    r = thin + 2
+    dens = mask.astype(np.float32)  # becomes the box sum of the mask, radius r
+    for ax in (0, 1):
+        c = np.cumsum(np.pad(dens, [(r + 1, r) if a == ax else (0, 0) for a in (0, 1)]), axis=ax)
+        n = mask.shape[ax]
+        dens = (np.take(c, np.arange(2 * r + 1, 2 * r + 1 + n), axis=ax) - np.take(c, np.arange(n), axis=ax))
+    solid = mask & (dens / (2 * r + 1) ** 2 > 0.5)
+    lines = np.zeros_like(mask)
+    for t in (False, True):
+        m, sd = (mask.T, solid.T) if t else (mask, solid)
+        closed = ~_box_any(~_box_any(m, 1, 1), 1, 1)  # closing along the run axis
+        min_len = min_frac * m.shape[1]
+        hit = m & (_run_lengths(closed) >= min_len) & (_run_lengths(m.T).T <= thin)
+        found = np.zeros_like(m)
+        for y in np.flatnonzero(hit.any(axis=1)):
+            for s0, e0 in _runs(closed[y]):
+                hs = hit[y, s0:e0]
+                if e0 - s0 < min_len or not hs.any():
+                    continue
+                for a, b in _runs(hs):
+                    a, b = a + s0, b + s0
+                    if not (a > s0 and sd[y, max(s0, a - r):a].any() and b < e0 and sd[y, b:min(e0, b + r)].any()):
+                        found[y, s0:e0] |= hs
+                        break
+        lines |= found.T if t else found
+    return mask & ~lines
+
+
+def _image_mask(px, threshold=0.15, step=1):
     rgb = px[:, :, :3]
     a = px[:, :, 3]
     if a.min() < 0.5 and a.max() > 0.5:
@@ -1292,7 +1358,22 @@ def _image_mask(px, threshold=0.15):
     border = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]])
     bg = np.median(border, axis=0)
     dist = np.abs(rgb - bg).max(axis=2)
-    return dist > threshold, "background_distance"
+    # A studio backdrop is rarely flat (vignette, gradient): fit a smooth quadratic
+    # background to the pixels that look like background, so light clothing in the
+    # middle is not lost against a background that is darker at the border.
+    h, w = dist.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    u, v = (xx / max(w - 1, 1) * 2 - 1).ravel(), (yy / max(h - 1, 1) * 2 - 1).ravel()
+    basis = np.stack([np.ones_like(u), u, v, u * u, u * v, v * v], axis=1)
+    flat = rgb.reshape(-1, 3)
+    for _ in range(2):
+        idx = np.flatnonzero((dist <= threshold).ravel())
+        if len(idx) < 0.1 * h * w:
+            break
+        idx = idx[::max(1, len(idx) // 20000)]
+        coef = np.linalg.lstsq(basis[idx], flat[idx], rcond=None)[0]
+        dist = np.abs(flat - basis @ coef).max(axis=1).reshape(h, w)
+    return _remove_lines(dist > threshold, step), "background_distance"
 
 
 def _components(mask):
@@ -1318,57 +1399,114 @@ def _components(mask):
     return comps
 
 
-def reference_split(run_id, image_path, min_share=0.01, threshold=0.15, margin=0.08):
-    """Split a reference sheet with several views side by side (front | side | back) into one image per view.
+def reference_split(run_id, image_path, min_share=0.01, threshold=0.15, margin=0.08, figure_share=0.25):
+    """Split a reference sheet with several views (front | side | back, or a 2x2 grid) into one image per view.
 
-    Finds the separate figures on a plain background, groups pieces that share a
-    column range (a hat, a held prop), and saves each figure, left to right, as
-    its own PNG with a margin. Look at the crops and decide which is the front
-    and which the side, then pass each to reference_import. A figure the
-    background check could not separate comes back as one crop: then crop by hand.
+    Finds the separate figures on a plain background after removing frame and
+    grid lines; labels and specks smaller than min_share of the biggest figure
+    are dropped. A piece of at least figure_share of the biggest is a figure; a
+    smaller piece close to a figure joins it (a hat, a held prop), and one far
+    from every figure is an inset (a hand close-up) that comes back under
+    "insets", not "views". Views come in reading order: rows top to bottom, left
+    to right inside a row. Look at the crops and decide which is the front and
+    which the side, then pass each to reference_import. A figure the background
+    check could not separate comes back as one crop: then crop by hand.
     """
     px, step, (W, H) = _load_rgba(image_path, max_side=900)
-    raw, method = _image_mask(px, threshold)
+    raw, method = _image_mask(px, threshold, step)
+    h, w = raw.shape
     comps = _components(raw)
     if not comps:
         return {"ok": False, "issues": ["no figure found against the background"]}
     big = max(len(c) for c in comps)
-    h, w = raw.shape
-    boxes = []
+    comps = [c for c in comps if len(c) >= min_share * big]
+    figs = [[c] for c in comps if len(c) >= figure_share * big]
+    near = max(3, int(0.03 * max(h, w)))
+    grown, cols = [], []
+    for g in figs:
+        m = np.zeros(h * w, dtype=bool)
+        m[g[0]] = True
+        grown.append(_box_any(_box_any(m.reshape(h, w), near, 0), near, 1).ravel())
+        cols.append((int((g[0] % w).min()), int((g[0] % w).max())))
+    loose = []
     for c in comps:
-        if len(c) < min_share * big:
+        if len(c) >= figure_share * big:
             continue
-        ys, xs = c // w, c % w
-        boxes.append([int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max()), len(c)])
-    boxes.sort(key=lambda b: b[0])
-    groups = []
-    for b in boxes:
-        if groups and b[0] <= groups[-1][1]:
-            g = groups[-1]
-            g[0], g[1] = min(g[0], b[0]), max(g[1], b[1])
-            g[2], g[3] = min(g[2], b[2]), max(g[3], b[3])
-            g[4] += b[4]
+        cx = ((c % w).min() + (c % w).max()) / 2  # a hat sits over its figure; an inset beside it does not
+        hits = [int(gm[c].sum()) if lo <= cx <= hi else 0 for gm, (lo, hi) in zip(grown, cols)]
+        k = int(np.argmax(hits))
+        if hits[k]:
+            figs[k].append(c)
         else:
-            groups.append(list(b))
+            loose.append([c])
+
+    def box(parts):
+        idx = np.concatenate(parts)
+        ys, xs = idx // w, idx % w
+        return [int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())]
+
+    fboxes = [box(g) for g in figs]
+    iboxes = [box(g) for g in loose]
+    # reading order; pixel rows run bottom-up, so the top row has the highest y
+    rows = []
+    for i in sorted(range(len(fboxes)), key=lambda i: -(fboxes[i][2] + fboxes[i][3])):
+        b = fboxes[i]
+        for row in rows:
+            r = fboxes[row[0]]
+            if min(b[3], r[3]) - max(b[2], r[2]) > 0.5 * min(b[3] - b[2], r[3] - r[2]):
+                row.append(i)
+                break
+        else:
+            rows.append([i])
+    rows = [sorted(row, key=lambda i: fboxes[i][0]) for row in rows]
+
     full, _, _ = _load_rgba(image_path)
     rdir = _ref_dir(run_id)
     stem = os.path.splitext(os.path.basename(image_path))[0]
+    every = fboxes + iboxes
+
+    def crop(b, name):
+        x0, x1, y0, y1 = b
+        mw, mh = int((x1 - x0) * margin) + 4, int((y1 - y0) * margin) + 4
+        lx, hx, ly, hy = x0 - mw, x1 + mw, y0 - mh, y1 + mh
+        for o in every:  # the margin stops halfway to a neighbouring figure or inset
+            if o is b:
+                continue
+            if o[2] <= y1 and o[3] >= y0:
+                if o[1] < x0:
+                    lx = max(lx, (o[1] + x0) // 2)
+                if o[0] > x1:
+                    hx = min(hx, (o[0] + x1) // 2)
+            if o[0] <= x1 and o[1] >= x0:
+                if o[3] < y0:
+                    ly = max(ly, (o[3] + y0) // 2)
+                if o[2] > y1:
+                    hy = min(hy, (o[2] + y1) // 2)
+        X0, X1 = max(0, lx * step), min(W, (hx + 1) * step)
+        Y0, Y1 = max(0, ly * step), min(H, (hy + 1) * step)
+        path = os.path.join(rdir, f"{stem}_{name}.png")
+        _save_rgba(path, full[Y0:Y1, X0:X1].copy())
+        return path
+
+    n = len(fboxes)
     out = []
-    for i, (x0, x1, y0, y1, n) in enumerate(groups):
-        X0, X1, Y0, Y1 = x0 * step, min(W - 1, (x1 + 1) * step), y0 * step, min(H - 1, (y1 + 1) * step)
-        mw, mh = int((X1 - X0) * margin) + 4, int((Y1 - Y0) * margin) + 4
-        X0, X1 = max(0, X0 - mw), min(W, X1 + mw)
-        Y0, Y1 = max(0, Y0 - mh), min(H, Y1 + mh)
-        crop = full[Y0:Y1, X0:X1].copy()
-        path = os.path.join(rdir, f"{stem}_view{i + 1}.png")
-        _save_rgba(path, crop)
-        out.append({"path": _p(path), "position": f"{i + 1} of {len(groups)} from the left",
-                    "aspect_w_over_h": round((x1 - x0 + 1) / (y1 - y0 + 1), 3), "height_px": (y1 - y0 + 1) * step})
+    for ri, row in enumerate(rows):
+        for ci, i in enumerate(row):
+            x0, x1, y0, y1 = fboxes[i]
+            path = crop(fboxes[i], f"view{len(out) + 1}")
+            out.append({"path": _p(path), "position": f"{len(out) + 1} of {n}", "row": ri + 1, "column": ci + 1,
+                        "aspect_w_over_h": round((x1 - x0 + 1) / (y1 - y0 + 1), 3), "height_px": (y1 - y0 + 1) * step})
+    insets = []
+    for k, (x0, x1, y0, y1) in enumerate(iboxes):
+        path = crop(iboxes[k], f"inset{k + 1}")
+        insets.append({"path": _p(path), "center_from_top_left": [round((x0 + x1 + 1) / 2 / w, 3),
+                                                                   round(1 - (y0 + y1 + 1) / 2 / h, 3)]})
     issues = []
     if len(out) == 1:
         issues.append("only one figure found: the image is a single view, or the views touch")
-    _write_journal(f"- reference_split({os.path.basename(image_path)}) -> {len(out)} view(s)")
-    return {"ok": True, "views": out, "issues": issues, "method": method}
+    _write_journal(f"- reference_split({os.path.basename(image_path)}) -> {len(out)} view(s), {len(insets)} inset(s)")
+    return {"ok": True, "views": out, "insets": insets, "order": "rows top to bottom, left to right inside a row",
+            "issues": issues, "method": method}
 
 
 def photo_sheet(run_id, paths, label="research_photos", cell=256, cols=4):
@@ -1423,7 +1561,7 @@ def reference_import(run_id, view, image_path, flip=False, threshold=0.15):
         raise ValueError("view must be front or side")
     plan = _load_plan(run_id)
     px, step, (W0, H0) = _load_rgba(image_path, max_side=640)
-    raw, method = _image_mask(px, threshold)
+    raw, method = _image_mask(px, threshold, step)
     comp, n = _largest_component(raw)
     mask = _fill_small_holes(comp)
     h, w = mask.shape
