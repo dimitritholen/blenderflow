@@ -15,7 +15,7 @@ User request: $ARGUMENTS
 - Helper module: `${CLAUDE_PLUGIN_ROOT}/scripts/bf_blender.py`. Before you pass this path anywhere, convert every backslash to a forward slash. Call the result HELPER.
 - Agent types: `blenderflow:modeler`, `blenderflow:texturer`, `blenderflow:rigger`, `blenderflow:animator`, `blenderflow:reviewer`.
 - There is ONE Blender instance. Only one agent touches Blender at a time. Never run two Blender agents in parallel. Never call Blender tools yourself while an agent is running.
-- Never save over the user's file. Snapshots use `save_as_mainfile(copy=True)` into the run dir. Never call `wm.save_mainfile`. Never call `save_as_mainfile` without `copy=True`, unless the user chose a save target in step 8.
+- Never save over the user's file. Snapshots use `save_as_mainfile(copy=True)` into the run dir. Never call `wm.save_mainfile`. Never call `save_as_mainfile` without `copy=True`, unless the user chose a save target in step 5.
 
 ### Helper loader
 

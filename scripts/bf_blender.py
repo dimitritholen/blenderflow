@@ -114,17 +114,36 @@ def fingerprint():
             me = ob.data
             row += [len(me.vertices), len(me.polygons),
                     round(sum(v.co.length for v in me.vertices), 4),
-                    [u.name for u in me.uv_layers]]
+                    [u.name for u in me.uv_layers],
+                    [round(sum(d.uv.x + 2 * d.uv.y for d in u.data), 4) for u in me.uv_layers],
+                    sorted((a.name, a.domain, a.data_type) for a in me.attributes),
+                    [p.material_index for p in me.polygons][:4096]]
         if ob.type == 'ARMATURE' and ob.pose:
             row.append([[round(v, 5) for col in pb.matrix_basis for v in col] for pb in ob.pose.bones])
         rows.append(row)
+    n_objects = len(rows)
+    for mat in sorted(bpy.data.materials, key=lambda m: m.name):
+        if mat.node_tree:
+            nodes = []
+            for n in sorted(mat.node_tree.nodes, key=lambda n: n.name):
+                vals = []
+                for s in n.inputs:
+                    v = getattr(s, "default_value", None)
+                    try:
+                        vals.append([round(x, 5) for x in v])
+                    except TypeError:
+                        vals.append(round(v, 5) if isinstance(v, float) else v)
+                nodes.append([n.name, n.bl_idname, vals])
+            links = sorted((l.from_node.name, l.from_socket.identifier, l.to_node.name, l.to_socket.identifier)
+                           for l in mat.node_tree.links)
+            rows.append(["material", mat.name, nodes, links])
     rows.append([scene.frame_current, scene.frame_start, scene.frame_end,
                  scene.camera.name if scene.camera else "", scene.render.engine,
                  scene.render.resolution_x, scene.render.resolution_y,
                  sorted(m.name for m in bpy.data.materials), sorted(i.name for i in bpy.data.images),
                  len(bpy.data.cameras), len(bpy.data.lights)])
     h.update(json.dumps(rows, default=str).encode())
-    return {"fingerprint": h.hexdigest(), "objects": len(rows) - 1}
+    return {"fingerprint": h.hexdigest(), "objects": n_objects}
 
 
 # --------------------------------------------------------------------------
