@@ -67,6 +67,18 @@ Run every check that applies. Mark checks that do not apply `n.a.`.
   - loose verts, duplicate verts, degenerate faces
   - `inconsistent_normal_edges` and `inside_out`
   - ngons and poles where they matter: deforming or subdivided areas
+- **Deformation topology.** Run `bf.topology_report(names, joints=...)` and save the JSON.
+  - Report: quad %, valence histogram, skinny faces, non-planar and concave quads, density spread, and self-intersections.
+  - For a mesh that will be rigged, such as a character or creature, pass `joints` built from the specialist's joint positions:
+    - `{"name", "head": pivot, "axis": direction of the limb segment the rings cross, "reach": half-width of the bend zone (about 0.35 x the shorter bone), "radius": limb radius x 1.5}`.
+    - Each joint needs at least 2 edge rings, and no poles in the bend-zone core.
+  - After rigging, pass `armature=` instead and the bend zones come from the bones.
+  - Severity:
+    - Missing rings, or poles in the core of a joint the brief makes bend hard (knees, elbows): MAJOR.
+    - Poles at standard branch points (crotch, armpit, thumb base): MINOR at most.
+    - Non-planar quads above about 30° on a deforming mesh: MAJOR.
+    - Skinny faces and self-intersecting shells on rigid props are usually fine, and are not issues when the specialist declared them.
+  - Render a close-up of every flagged zone.
 - **Transforms.** Unapplied scale or rotation, and negative scale.
 - **Origin.** `origin_offset_from_bottom_center`; a floor prop should sit at 0,0,0 offset with the bottom at Z = 0.
 - **Real-world scale.** `dimensions_m` against the brief, or against real objects of that type. A dining chair seat is about 0.42 to 0.48 m high, and the whole chair is about 0.8 to 1.0 m tall.
@@ -100,15 +112,23 @@ Run every check that applies. Mark checks that do not apply `n.a.`.
   - unweighted verts, non-normalised weights, influence count
   - groups without bones, deform bones without groups
 - **Extreme poses.** Run `bf.pose_test(RUN_ID, armature, poses, prefix="s<S>_iter<N>_pose")`. Use poses for elbows and knees at about 120° bend, shoulders at about 90° raise, and spine and forearm twist at about 90°. Use the rig's real bone names. `thickness_ratio` below 0.85 means volume loss; collapse under twist means candy-wrapper. Look at each render.
+  - On an IK rig, the IK overrides FK rotations of the leg bones. Pass the rig's IK/FK switch through `props`, for example `props={"foot_ik.L": {"ik_fk": 0}, "foot_ik.R": {"ik_fk": 0}}`. `pose_test` restores it afterwards and refreshes the drivers.
+  - `pose_test` detaches the armature's action while it runs, so renders show the test pose even on an animated rig, and it reattaches the action afterwards.
+  - Never change the IK/FK switch, the action or `action_influence` by hand.
 - **IK/FK.** Read `bf.ik_test(armature)`. A tip-to-target distance above 0.01 m for a reachable target means broken IK. FK must work through the pose_test rotations.
-- **Rest pose.** The helper restores it. Confirm with a fingerprint match and a rest render.
+- **Joint topology.** Run `bf.topology_report([mesh], armature=armature)`. It lists, per joint, the edge rings and the poles in the bend zone. Weigh it with the pose renders: a joint that flags here and also creases in a render is a real issue.
+- **Rest pose.** The helper restores it. Confirm with a fingerprint match and a rest render. The fingerprint covers pose, constraint influences, custom properties, the action and drivers.
 
 ### Animation
 
 - **Timing.** Read `bf.anim_report(names, loop=<brief>)` for frame range, fps and duration against the brief.
 - **Curves.** From the same report: F-curve spikes, pops between keys, loop seam mismatches.
+  - Spikes and pops are candidates, ranked by acceleration relative to the curve's own range. Check every candidate in the frames. A tight but smooth ease on a small-range curve, such as a hip bob, is not a defect.
+  - The loop seam compares `frame_end + 1` with `frame_start`: a 24-frame loop has frame 25 equal to frame 1.
 - **Sampled frames.** Pick frames with `bf.sample_frames(6)`; it always includes the first and last frame. Render each with `bf.render_view(path, names, "PERSP", engine="BLENDER_WORKBENCH", frame=f)`. Look at them in order: poses, popping, readability.
-- **Feet.** With a rig, read `bf.foot_slide(armature)`. A planted-foot slide above 0.005 m per frame is foot sliding.
+- **Feet.** With a rig, read `bf.foot_slide(armature)`.
+  - For a cycle that travels, or a static pose, a planted-foot slide above 0.005 m per frame is foot sliding.
+  - For an in-place (treadmill) cycle, the planted foot should move at the belt speed. Judge `contact_speed_spread` and the flat-phase speed against that belt speed. Heel-rock and toe-roll frames may be slower on the ankle bone while the contact point keeps belt speed.
 - **Interpenetration.** Read `bf.interpenetration(frames=...)`: mesh overlaps and parts below ground.
 
 ### Always

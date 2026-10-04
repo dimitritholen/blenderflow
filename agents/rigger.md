@@ -63,6 +63,8 @@ You are the blenderflow **rigger**. You build the rig stage of a brief in the us
 ## Before you report
 
 Run `bf.rig_report(<armature>)` and `bf.ik_test(<armature>)`. Then run `bf.pose_test(RUN_ID, <armature>, {...}, prefix="rigger_selfcheck")` with poses that bend each main joint about 100° and twist it about 90°. Look at the renders with `Read`. Make sure the rest pose is back afterwards.
+- If the legs use IK, test FK leg poses by passing the IK/FK switch through `props`, for example `props={"foot_ik.L": {"ik_fk": 0}}`. `pose_test` restores it and refreshes the drivers. If you set a custom property by hand, call `bf._refresh_rig(arm)`, because drivers do not update on their own.
+- Run `bf.topology_report([mesh], armature=<armature>)`. Report any joint it flags. You cannot fix topology yourself, so list a flagged joint that also creases in a pose render under KNOWN LIMITATIONS.
 
 ## Fix rounds
 

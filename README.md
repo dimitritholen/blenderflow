@@ -14,7 +14,7 @@ You describe what you want ("Model a low-poly wooden chair and give it a wood ma
 | `agents/rigger.md` | Armature, weights, IK/FK, deformation at extreme poses. |
 | `agents/animator.md` | Keyframes: frame range and fps, clean F-curves, planted feet, loops. |
 | `agents/reviewer.md` | Read-only inspection. It returns the verdict contract below, with an evidence path on every issue. |
-| `scripts/bf_blender.py` | A helper that agents load into Blender through `execute_blender_code`. It handles snapshots and rollback, deterministic renders from temporary cameras, viewport captures (wireframe, face orientation), and numeric checks for meshes, UVs, materials, rigs and animation. It also provides a scene fingerprint, so the reviewer can prove it changed nothing, and cleanup of temporary review objects. |
+| `scripts/bf_blender.py` | A helper that agents load into Blender through `execute_blender_code`. It handles snapshots and rollback, deterministic renders from temporary cameras, viewport captures (wireframe, face orientation), and numeric checks for meshes, UVs, materials, rigs and animation. `topology_report` checks deformation topology: edge rings and poles per joint (from the rig, or from given joint positions before rigging), quad ratio, valence, non-planar and skinny faces, density spread and self-intersection. It also provides a scene fingerprint, so the reviewer can prove it changed nothing, and cleanup of temporary review objects. |
 
 ### The loop, per stage
 

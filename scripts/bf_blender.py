@@ -120,6 +120,13 @@ def fingerprint():
                     [p.material_index for p in me.polygons][:4096]]
         if ob.type == 'ARMATURE' and ob.pose:
             row.append([[round(v, 5) for col in pb.matrix_basis for v in col] for pb in ob.pose.bones])
+            row.append([[pb.name, pb.rotation_mode,
+                         [(c.name, c.type, round(c.influence, 5), c.mute) for c in pb.constraints],
+                         sorted((k, str(pb[k])) for k in pb.keys())]
+                        for pb in ob.pose.bones])
+        ad = ob.animation_data
+        row.append([ad.action.name if ad and ad.action else None,
+                    sorted((d.data_path, d.driver.expression) for d in ad.drivers) if ad else []])
         rows.append(row)
     n_objects = len(rows)
     for mat in sorted(bpy.data.materials, key=lambda m: m.name):
@@ -454,6 +461,181 @@ def mesh_report(names=None, evaluated=False):
     return out
 
 
+def _joint_bands(ob, arm, me, mw):
+    """Per joint (deform bone with a deform parent): verts in the slab around the
+    bone head that are weighted to the bone or its parent."""
+    vg = {g.name: g.index for g in ob.vertex_groups}
+    bands = []
+    for pb in arm.pose.bones:
+        b = pb.bone
+        if not (b.use_deform and b.parent and b.parent.use_deform):
+            continue
+        # Twist helpers share a limb with their driver bone; they are not bend joints.
+        if "twist" in b.name.lower():
+            continue
+        if b.name not in vg and b.parent.name not in vg:
+            continue
+        head = arm.matrix_world @ b.head_local
+        # Edge rings at a joint run across the longer of the two limb segments:
+        # the shin at the ankle, the forearm at the wrist, the thigh at the hip.
+        seg = b if b.length >= b.parent.length else b.parent
+        axis = ((arm.matrix_world @ seg.tail_local) - (arm.matrix_world @ seg.head_local)).normalized()
+        reach = max(min(b.length, b.parent.length) * 0.35, 1e-4)
+        # The limb on both sides of the joint: bone, parent, their twist helpers,
+        # and the bone's children. Sibling limbs stay out.
+        fam = {b, b.parent, *b.children}
+        fam |= {c for c in b.parent.children if "twist" in c.name.lower()}
+        gidx = {vg[x.name] for x in fam if x.name in vg}
+        ids, ax = [], []
+        for v in me.vertices:
+            t = (mw @ v.co - head).dot(axis)
+            if abs(t) <= reach and any(g.group in gidx and g.weight > 0.05 for g in v.groups):
+                ids.append(v.index)
+                ax.append(t)
+        bands.append({"joint": b.name, "parent": b.parent.name, "reach": reach, "ids": ids, "axial": ax})
+    return bands
+
+
+def _manual_bands(joints, me, mw):
+    """Bend zones from given joint positions, for meshes that have no rig yet.
+
+    joints: [{"name": "knee.L", "head": [x,y,z], "axis": [x,y,z], "reach": 0.07, "radius": 0.15}]
+    head is the pivot in world space, axis the direction of the limb segment the
+    rings run across, reach the half-width of the zone along the axis, radius
+    how far from the axis verts may lie (keeps the other leg out).
+    """
+    from mathutils import Vector as V
+    bands = []
+    for j in joints:
+        head, axis = V(j["head"]), V(j["axis"]).normalized()
+        reach, radius = j.get("reach", 0.07), j.get("radius", 0.15)
+        ids, ax = [], []
+        for v in me.vertices:
+            d = mw @ v.co - head
+            t = d.dot(axis)
+            if abs(t) <= reach and (d - axis * t).length <= radius:
+                ids.append(v.index)
+                ax.append(t)
+        bands.append({"joint": j["name"], "parent": None, "reach": reach, "ids": ids, "axial": ax})
+    return bands
+
+
+def topology_report(names=None, armature=None, joints=None, skinny_ratio=12.0, nonplanar_deg=12.0):
+    """Deformation-quality topology checks per mesh.
+
+    Always: quad/tri/ngon mix, valence histogram, skinny faces, non-planar and
+    concave quads, edge-length/area spread, and self-intersection.
+    With an armature (argument, or found via the Armature modifier), or with
+    explicit `joints` (see _manual_bands) for an unrigged mesh: per joint, the
+    poles inside the bend zone and how many edge rings cross it. A joint needs
+    at least 2 rings to bend without collapsing; 3 is better.
+
+    skinny_faces and nonplanar_quads matter most on deforming or subdivided
+    meshes; long thin faces on rigid props (spindles, rails) are normal.
+    self_intersections on a joined prop may be deliberate overlapping shells.
+    """
+    from mathutils.bvhtree import BVHTree
+    out = []
+    for ob in _objects(names):
+        if ob.type != 'MESH':
+            continue
+        me = ob.data
+        mw = ob.matrix_world
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bm.transform(mw)
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        nf = len(bm.faces) or 1
+        quads = sum(1 for f in bm.faces if len(f.verts) == 4)
+        tris = sum(1 for f in bm.faces if len(f.verts) == 3)
+        ngons = nf - quads - tris if bm.faces else 0
+        valence = {}
+        for v in bm.verts:
+            if v.is_boundary or not v.link_faces:
+                continue
+            k = len(v.link_edges)
+            valence[k] = valence.get(k, 0) + 1
+        skinny, nonplanar, concave = [], [], []
+        for f in bm.faces:
+            edges = [e.calc_length() for e in f.edges]
+            area = f.calc_area()
+            if area > 1e-12:
+                # longest edge against the mean height it implies; 1 is a square
+                if max(edges) ** 2 / area > skinny_ratio:
+                    skinny.append(f.index)
+            if len(f.verts) == 4:
+                a, b, c, d = (v.co for v in f.verts)
+                n1 = (b - a).cross(c - a)
+                n2 = (c - a).cross(d - a)
+                if n1.length > 1e-12 and n2.length > 1e-12:
+                    ang = math.degrees(n1.angle(n2))
+                    if ang > nonplanar_deg:
+                        nonplanar.append((f.index, round(ang, 1)))
+                    if n1.dot(n2) < 0:
+                        concave.append(f.index)
+        lengths = sorted(e.calc_length() for e in bm.edges)
+        areas = sorted(f.calc_area() for f in bm.faces)
+
+        def spread(xs):
+            if not xs:
+                return None
+            p5, p95 = xs[int(len(xs) * 0.05)], xs[int(len(xs) * 0.95) - 1 if len(xs) > 1 else 0]
+            mean = sum(xs) / len(xs)
+            sd = (sum((x - mean) ** 2 for x in xs) / len(xs)) ** 0.5
+            return {"p5": round(p5, 5), "p95": round(p95, 5), "p95_over_p5": round(p95 / max(p5, 1e-12), 2),
+                    "cv": round(sd / max(mean, 1e-12), 3)}
+
+        # Self-intersection: overlapping face pairs that share no vertex.
+        tree = BVHTree.FromBMesh(bm)
+        verts_of = [set(v.index for v in f.verts) for f in bm.faces]
+        selfx = [(a, b) for a, b in tree.overlap(tree) if a < b and not (verts_of[a] & verts_of[b])]
+        poles_all = {v.index for v in bm.verts if not v.is_boundary and v.link_faces and len(v.link_edges) != 4}
+        bm.free()
+
+        row = {
+            "object": ob.name, "faces": nf, "quad_pct": round(100 * quads / nf, 1), "tris": tris, "ngons": ngons,
+            "valence_histogram": dict(sorted(valence.items())), "poles": len(poles_all),
+            "skinny_faces": len(skinny), "skinny_examples": skinny[:10],
+            "nonplanar_quads": len(nonplanar), "nonplanar_worst": sorted(nonplanar, key=lambda t: -t[1])[:5],
+            "concave_quads": len(concave),
+            "edge_length_spread": spread(lengths), "face_area_spread": spread(areas),
+            "self_intersections": len(selfx), "self_intersection_examples": selfx[:10],
+        }
+        arm_ob = bpy.data.objects.get(armature) if armature else next(
+            (m.object for m in ob.modifiers if m.type == 'ARMATURE' and m.object), None)
+        if joints or arm_ob:
+            bands = _manual_bands(joints, me, mw) if joints else _joint_bands(ob, arm_ob, me, mw)
+            joint_rows = []
+            for band in bands:
+                # The core of the bend zone is the middle 60% of the slab. Poles at
+                # the slab's edge (e.g. where a foot branches off below the ankle
+                # rings) are reported but do not fail the joint.
+                pole_ids = [i for i, t in zip(band["ids"], band["axial"])
+                            if i in poles_all and abs(t) <= band["reach"] * 0.6]
+                edge_poles = [i for i, t in zip(band["ids"], band["axial"])
+                              if i in poles_all and abs(t) > band["reach"] * 0.6]
+                # cluster the band's axial positions into rings (edge loops across the limb)
+                tol = band["reach"] * 0.08
+                rings = 0
+                last = None
+                for t in sorted(band["axial"]):
+                    if last is None or t - last > tol:
+                        rings += 1
+                    last = t
+                joint_rows.append({"joint": band["joint"], "parent": band["parent"], "band_verts": len(band["ids"]),
+                                   "rings": rings, "poles_in_bend_zone": len(pole_ids), "pole_verts": pole_ids[:10],
+                                   "poles_at_zone_edge": len(edge_poles),
+                                   "ok": rings >= 2 and not pole_ids})
+            row["joint_source"] = "joints argument" if joints else f"armature {arm_ob.name}"
+            row["joints"] = joint_rows
+            row["joints_failing"] = [j["joint"] for j in joint_rows if not j["ok"]]
+        else:
+            row["joints"] = "n.a. (no rig; pass armature= or joints= to check bend zones)"
+        out.append(row)
+    return out
+
+
 # --------------------------------------------------------------------------
 # UVs
 # --------------------------------------------------------------------------
@@ -753,12 +935,14 @@ def texture_padding_report(names=None, max_res=512):
 # --------------------------------------------------------------------------
 
 def _side(name):
+    """Return (side, convention), where convention names the suffix family, e.g. ".L/.R"."""
     n = name.lower()
     for l, r in ((".l", ".r"), ("_l", "_r"), ("-l", "-r"), ("left", "right")):
+        family = f"{l.upper()}/{r.upper()}" if l != "left" else "Left/Right"
         if n.endswith(l) or (l == "left" and "left" in n):
-            return "L", l
+            return "L", family
         if n.endswith(r) or (r == "right" and "right" in n):
-            return "R", r
+            return "R", family
     return None, None
 
 
@@ -771,7 +955,7 @@ def rig_report(armature, meshes=None, max_influences=4):
     roots = [b.name for b in bones if b.parent is None]
     default_named = [n for n in names if n.startswith("Bone")]
     conventions = {s for s in (_side(n)[1] for n in names) if s}
-    if len({c.strip(".-_") for c in conventions}) > 1 or len(conventions) > 2:
+    if len(conventions) > 1:
         issues.append(f"mixed side-suffix conventions: {sorted(conventions)}")
     lefts = {n for n in names if _side(n)[0] == "L"}
     unmatched = []
@@ -844,30 +1028,69 @@ def _joint_spread(mesh_ob, arm, bone_name, dg, ids=None):
     me = ev.to_mesh()
     pb = arm.pose.bones[bone_name]
     head = arm.matrix_world @ pb.head
+    axis = ((arm.matrix_world @ pb.tail) - head).normalized()
     reach = (pb.tail - pb.head).length * 0.35
     mw = ev.matrix_world
     if ids is None:
-        ids = [v.index for v in me.vertices if (mw @ v.co - head).length < max(reach, 1e-4) * 1.6]
+        # Verts in a slab across the joint that belong to this bone's family
+        # (the bone, its parent, its children, and twist helpers under the
+        # parent). Sibling limbs stay out, so the other leg never counts.
+        # A sphere would catch the other leg at the knee and miss most of a
+        # wide torso ring at the spine.
+        family = {pb.bone, *pb.bone.children}
+        if pb.bone.parent:
+            family.add(pb.bone.parent)
+            family |= {c for c in pb.bone.parent.children if "twist" in c.name.lower()}
+        gidx = {mesh_ob.vertex_groups[b.name].index for b in family if b.name in mesh_ob.vertex_groups}
+        base = mesh_ob.data.vertices
+        ids = []
+        for v in me.vertices:
+            co = mw @ v.co
+            if abs((co - head).dot(axis)) > max(reach, 1e-4):
+                continue
+            if gidx and not any(g.group in gidx and g.weight > 0.2 for g in base[v.index].groups):
+                continue
+            ids.append(v.index)
     d = [(mw @ me.vertices[i].co - head).length for i in ids if i < len(me.vertices)]
     ev.to_mesh_clear()
     return ids, (sum(d) / len(d) if d else None)
 
 
-def pose_test(run_id, armature, poses, mesh=None, prefix="pose", render=True):
+def _refresh_rig(arm):
+    """Re-evaluate drivers and constraints. Setting a custom property from Python
+    does not trigger dependent drivers on its own."""
+    arm.update_tag(refresh={'OBJECT', 'DATA'})
+    bpy.context.view_layer.update()
+
+
+def pose_test(run_id, armature, poses, mesh=None, prefix="pose", render=True, props=None):
     """Apply test poses one at a time, measure joint thickness change and render.
 
     poses: {"label": {"bone": [rx, ry, rz] degrees (XYZ euler, local)}}
-    Restores the original pose afterwards. thickness_ratio is the posed/rest
-    mean distance of the joint's verts to the joint pivot; below 0.85 suggests
-    volume loss or candy-wrapper collapse at that joint.
+    props: optional pose-bone custom properties to set during the test, e.g.
+    {"foot_ik.L": {"ik_fk": 0}} to test FK legs on an IK rig.
+    The armature's action is detached during the test (otherwise the animation
+    overrides the test pose in renders). Pose, rotation modes, props and action
+    are all restored afterwards. thickness_ratio is the posed/rest mean distance
+    of the joint's verts to the joint pivot; below 0.85 suggests volume loss or
+    candy-wrapper collapse at that joint.
     """
     arm = bpy.data.objects[armature]
     mesh_ob = bpy.data.objects[mesh] if mesh else next(
         (o for o in bpy.data.objects if o.type == 'MESH' and any(m.type == 'ARMATURE' and m.object == arm for m in o.modifiers)), None)
     saved = _save_pose(arm)
     saved_modes = {pb.name: pb.rotation_mode for pb in arm.pose.bones}
+    ad = arm.animation_data
+    saved_action = (ad.action, ad.action_slot) if ad and ad.action else None
+    saved_props = {b: {k: arm.pose.bones[b][k] for k in kv} for b, kv in (props or {}).items()}
     results = []
     try:
+        if saved_action:
+            ad.action = None
+        for b, kv in (props or {}).items():
+            for k, v in kv.items():
+                arm.pose.bones[b][k] = v
+        _refresh_rig(arm)
         dg = bpy.context.evaluated_depsgraph_get()
         for label, spec in poses.items():
             _load_pose(arm, saved)
@@ -890,9 +1113,15 @@ def pose_test(run_id, armature, poses, mesh=None, prefix="pose", render=True):
         _load_pose(arm, saved)
         for pb in arm.pose.bones:
             pb.rotation_mode = saved_modes[pb.name]
-        bpy.context.view_layer.update()
+        for b, kv in saved_props.items():
+            for k, v in kv.items():
+                arm.pose.bones[b][k] = v
+        if saved_action:
+            ad.action = saved_action[0]
+            ad.action_slot = saved_action[1]
+        _refresh_rig(arm)
     return {"armature": armature, "mesh": mesh_ob.name if mesh_ob else None, "results": results,
-            "rest_pose_restored": True}
+            "rest_pose_restored": True, "action_restored": bool(saved_action)}
 
 
 def ik_test(armature, offset=(0.0, 0.0, 0.15)):
@@ -956,27 +1185,36 @@ def anim_report(names=None, spike_k=8.0, loop=False, loop_tol=1e-3):
         keys = [k.co.x for fc in curves for k in fc.keyframe_points]
         spikes, pops, seams = [], [], []
         for fc in curves:
-            vals = [fc.evaluate(f) for f in range(fs, fe + 1)]
+            # Sample one frame past the end: in a loop, frame_end + 1 is frame_start again.
+            vals = [fc.evaluate(f) for f in range(fs, fe + 2)]
             if len(vals) < 4:
                 continue
             d1 = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
             d2 = [d1[i + 1] - d1[i] for i in range(len(d1) - 1)]
-            med2 = sorted(abs(x) for x in d2)[len(d2) // 2] + 1e-6
-            med1 = sorted(abs(x) for x in d1)[len(d1) // 2] + 1e-6
+            med2 = sorted(abs(x) for x in d2)[len(d2) // 2]
+            med1 = sorted(abs(x) for x in d1)[len(d1) // 2]
+            # A smooth one-cycle sine peaks at about 0.034 * range in acceleration, so
+            # 0.25 * range only trips on real snaps. This keeps constant-speed curves
+            # (median acceleration ~0, e.g. treadmill feet) from flagging every ease.
+            span = (max(vals) - min(vals)) or 1e-9
             label = f"{fc.data_path}[{fc.array_index}]"
             for i, x in enumerate(d2):
-                if abs(x) > spike_k * med2 and abs(x) > 1e-3:
-                    spikes.append({"curve": label, "frame": fs + i + 1, "accel": round(x, 4), "median": round(med2, 5)})
-            for i, x in enumerate(d1):
-                if abs(x) > spike_k * med1 and abs(x) > 1e-3:
+                if abs(x) > max(spike_k * med2, 0.25 * span, 1e-3):
+                    spikes.append({"curve": label, "frame": fs + i + 1, "accel": round(x, 4),
+                                   "accel_vs_range": round(abs(x) / span, 3)})
+            for i, x in enumerate(d1[:-1]):
+                if abs(x) > max(spike_k * med1, 0.5 * span, 1e-3):
                     pops.append({"curve": label, "frames": [fs + i, fs + i + 1], "jump": round(x, 4)})
             if loop:
+                # Seam: frame_end + 1 must equal frame_start in value. The slope change
+                # across the seam (into frame_end + 1, out of frame_start) is an
+                # acceleration, so it is judged by the same rule as spikes elsewhere.
                 dv = abs(vals[0] - vals[-1])
                 dd = abs(d1[0] - d1[-1])
-                if dv > loop_tol or dd > loop_tol * 10:
-                    seams.append({"curve": label, "start": round(vals[0], 4), "end": round(vals[-1], 4),
+                if dv > loop_tol or dd > max(spike_k * med2, 0.25 * span, loop_tol * 10):
+                    seams.append({"curve": label, "start": round(vals[0], 4), "after_end": round(vals[-1], 4),
                                   "velocity_start": round(d1[0], 4), "velocity_end": round(d1[-1], 4)})
-        spikes.sort(key=lambda s: abs(s["accel"]) / s["median"], reverse=True)
+        spikes.sort(key=lambda s: s["accel_vs_range"], reverse=True)
         rows.append({"object": ob.name, "fcurves": len(curves),
                      "key_range": [min(keys), max(keys)] if keys else None,
                      "spikes": spikes[:10], "spike_count": len(spikes),
@@ -1007,16 +1245,23 @@ def foot_slide(armature, bones=None, contact_band=0.02, step=1):
             continue
         zmin = min(p.z for _, p in pts)
         worst, total = 0.0, 0.0
-        frames = []
+        frames, speeds = [], []
         for (f0, p0), (f1, p1) in zip(pts, pts[1:]):
             if p0.z <= zmin + contact_band and p1.z <= zmin + contact_band:
                 d = ((p1 - p0).to_2d()).length
                 total += d
+                speeds.append(d)
                 if d > 0.005:
                     frames.append(f1)
                 worst = max(worst, d)
+        # For an in-place (treadmill) cycle the planted foot should move at an even
+        # speed, so judge contact_speed_spread rather than the raw slide.
         out.append({"bone": b, "ground_z": round(zmin, 4), "max_slide_per_frame_m": round(worst, 4),
-                    "total_slide_m": round(total, 4), "sliding_frames": frames[:30]})
+                    "total_slide_m": round(total, 4), "sliding_frames": frames[:30],
+                    "contact_frames": len(speeds),
+                    "contact_speed_min": round(min(speeds), 4) if speeds else None,
+                    "contact_speed_max": round(max(speeds), 4) if speeds else None,
+                    "contact_speed_spread": round(max(speeds) - min(speeds), 4) if speeds else None})
     return out
 
 

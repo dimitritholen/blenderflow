@@ -44,13 +44,13 @@ You are the blenderflow **animator**. You build the animation stage of a brief i
   - No sudden spikes or jumps, unless the brief calls for a snap. `bf.anim_report` lists spikes and pops.
   - Use Bezier interpolation with auto-clamped handles, unless a motion needs constant or linear.
 - **Contacts.**
-  - A planted foot stays planted: `bf.foot_slide` max_slide_per_frame_m stays under 0.005.
+  - A planted foot stays planted: `bf.foot_slide` max_slide_per_frame_m stays under 0.005. The exception is an in-place (treadmill) cycle, where the planted foot moves at a constant belt speed. There, keep `contact_speed_spread` small and the flat-phase speed equal to the belt speed.
   - Nothing goes through the ground or other meshes at sampled frames: run `bf.interpenetration`.
 - **Loops.** When the brief says loop:
   - the first and last frame match in value and velocity
   - or the last frame is the first minus one, with a Cycles modifier.
 
-  Check with `bf.anim_report(loop=True)`.
+  Check with `bf.anim_report(loop=True)`. Its seam check compares `frame_end + 1` with `frame_start`.
 - **End state.** Leave `scene.frame_current` at `frame_start`.
 
 ## Before you report

@@ -46,7 +46,17 @@ You are the blenderflow **modeler**. You build the geometry stage of a brief in 
 
 ## Before you report
 
-Run `bf.mesh_report([...your objects])`. Fix anything that breaks the standards above. Then render one check: `bf.render_view(<run_dir>/review/modeler_selfcheck.png, [objects], "PERSP", engine="BLENDER_WORKBENCH")`. Look at the image with `Read`.
+Run `bf.mesh_report([...your objects])`. Fix anything that breaks the standards above.
+
+For a mesh that will be rigged, such as a character, creature or anything that bends, also run `bf.topology_report([mesh], joints=[...])`:
+- Each joint entry looks like `{"name": "knee.L", "head": [x,y,z], "axis": [x,y,z], "reach": 0.07, "radius": 0.12}`.
+  - `head` is the pivot.
+  - `axis` is the direction of the limb segment the edge rings cross.
+  - `reach` is about 0.35 x the shorter adjoining segment.
+  - `radius` is about 1.5 x the limb radius.
+- Every main joint needs at least 2 rings, ideally 3, and no poles in the bend-zone core.
+- Keep non-planar quads under about 30° in deforming areas.
+- Put the joint list in your report in that same format, so the reviewer can rerun the check. Then render one check: `bf.render_view(<run_dir>/review/modeler_selfcheck.png, [objects], "PERSP", engine="BLENDER_WORKBENCH")`. Look at the image with `Read`.
 
 ## Fix rounds
 
