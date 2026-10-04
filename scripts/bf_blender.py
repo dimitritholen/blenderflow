@@ -150,7 +150,8 @@ def fingerprint():
     rows.append([scene.frame_current, scene.frame_start, scene.frame_end,
                  scene.camera.name if scene.camera else "", scene.render.engine,
                  scene.render.resolution_x, scene.render.resolution_y,
-                 sorted(m.name for m in bpy.data.materials), sorted(i.name for i in bpy.data.images),
+                 sorted(m.name for m in bpy.data.materials),
+                 sorted(i.name for i in bpy.data.images if i.type not in ('RENDER_RESULT', 'COMPOSITING')),
                  len(bpy.data.cameras), len(bpy.data.lights)])
     h.update(json.dumps(rows, default=str).encode())
     return {"fingerprint": h.hexdigest(), "objects": n_objects}
@@ -251,7 +252,7 @@ def _mark_temp(ob):
 
 def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16,
                 frame=None, ortho=None, add_light_if_dark=True, center=None, radius=None,
-                silhouette=False, hide_collections=(), time_limit=20, cache=True):
+                silhouette=False, hide_collections=(), time_limit=20, cache=True, clip_to=None):
     """Render the targets from a temporary camera and save a PNG.
 
     engine: None keeps the scene engine; "BLENDER_WORKBENCH" gives fast solid
@@ -259,6 +260,8 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
     center / radius: frame a point instead of the objects' bounds (close-ups).
     silhouette: flat black shape on white (Workbench), for reading the outline.
     hide_collections: collections hidden from this render (e.g. a "Set").
+    clip_to: metres in front of the centre that stay visible; anything nearer the camera is
+    clipped away (a close-up of ear.L from the side without ear.R in front of it).
     time_limit: seconds per Cycles render (denoising on), so one review render stays short.
     cache: reuse an earlier render when the scene state and every parameter are identical
     (the result says "cached": true). Pass cache=False to force a fresh render.
@@ -268,7 +271,7 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
     if cache:
         params = [view.upper(), engine, res, samples, frame, ortho, add_light_if_dark,
                   list(center) if center is not None else None, radius, silhouette, sorted(hide_collections),
-                  time_limit, sorted(names) if names else None]
+                  time_limit, sorted(names) if names else None, clip_to]
         key = hashlib.sha1((_state_hash() + json.dumps(params, default=str)).encode()).hexdigest()
         hit = _cache_get(path, key)
         if hit:
@@ -318,6 +321,8 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
             dist = radius / math.sin(fov / 2) * 1.05
         cam_data.clip_end = max(1000.0, dist * 4)
         cam_data.clip_start = min(0.01, radius / 100)
+        if clip_to is not None:
+            cam_data.clip_start = max(cam_data.clip_start, dist - clip_to)
         cam.matrix_world = Matrix.Translation(center - look * dist) @ rot.to_matrix().to_4x4()
         scene.camera = cam
         cam_info = _camera_info(view, center, radius, is_ortho, res, dist, cam_data.lens)
@@ -467,6 +472,109 @@ def render_views(run_id, prefix, names=None, views=("FRONT", "BACK", "LEFT", "RI
     return {"renders": [o["path"] for o in out], "sheet": sheet["path"],
             "sheet_layout": " | ".join(v.lower() for v in views) + " (4 per row)",
             "caption": caption([{"label": v.lower(), "camera": o.get("camera")} for v, o in zip(views, out)])}
+
+
+def _part_bounds(part, names=None):
+    """Objects that carry ``part`` (a vertex group with weight >= 0.5, or an object of that name)
+    and the world bounds of those vertices on the evaluated mesh (modifiers applied)."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    obs, pts = [], []
+    for ob in _objects(names):
+        if ob.type != 'MESH':
+            continue
+        vg = ob.vertex_groups.get(part)
+        if vg is None:
+            if ob.name == part:
+                ev = ob.evaluated_get(dg)
+                obs.append(ob)
+                pts += [ev.matrix_world @ Vector(c) for c in ev.bound_box]
+            continue
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        try:
+            gi = vg.index
+            found = [ev.matrix_world @ v.co for v in me.vertices
+                     if any(g.group == gi and g.weight >= 0.5 for g in v.groups)]
+        finally:
+            ev.to_mesh_clear()
+        if found:
+            obs.append(ob)
+            pts += found
+    if not pts:
+        return [], None, None
+    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    return obs, mn, mx
+
+
+def part_view(run_id, part, views=("FRONT", "LEFT", "PERSP"), margin=0.15, engine="BLENDER_WORKBENCH", res=384,
+              label=None, names=None, samples=16, time_limit=20):
+    """Close-up renders of one part with everything else hidden, as one captioned sheet.
+
+    The camera frames the part's vertices on the evaluated mesh (its vertex group; an object
+    named like the part also counts), or the part's bbox_m in plan.json when no mesh carries it
+    yet, plus ``margin``. Only the objects carrying the part render; every other object is
+    hidden for these renders and restored afterwards, except objects that overlap the part
+    (eyes, teeth, a hat), their children and grooms on a kept surface. Geometry between the
+    camera and the part is clipped away, so a side view of ear.L is not hidden behind ear.R
+    or the head; clipped neighbours can show open cut faces, which are not defects. Use it
+    while fixing a part and in DELTA reviews: a face fills the frame instead of 40 px of a
+    full-body sheet. Renders are cached like render_view. names: limit the search to these objects.
+    """
+    obs, mn, mx = _part_bounds(part, names)
+    source = "mesh"
+    if not obs:
+        path = os.path.join(run_dir(run_id), "plan.json")
+        plan = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                plan = json.load(fh)
+        bb = next((p.get("bbox_m") for p in plan.get("parts", []) if p.get("name") == part), None)
+        if not bb:
+            raise ValueError(f"no object carries part '{part}' and plan.json has no bbox_m for it")
+        mn, mx, source = Vector(bb[0]), Vector(bb[1]), "plan"
+        obs = _objects(names)
+    center = (mn + mx) / 2
+    radius = max((mx - mn).length / 2, 1e-3) * (1 + margin)
+    keep = {o.name for o in obs}
+    scene_obs = [o for o in bpy.context.scene.objects
+                 if o.type not in ('LIGHT', 'CAMERA') and not o.get(TEMP_TAG) and not o.hide_render]
+    for o in scene_obs:  # whatever sits on the part belongs in the close-up
+        if o.name not in keep and o.type != 'EMPTY':
+            _, _, omn, omx = _world_bbox([o])
+            if all(omn[i] <= mx[i] and omx[i] >= mn[i] for i in range(3)):
+                keep.add(o.name)
+    grew = True
+    while grew:  # children of kept objects, and grooms on a kept surface
+        grew = False
+        for o in scene_obs:
+            surf = getattr(o.data, "surface", None) if o.type == 'CURVES' else None
+            if o.name not in keep and ((o.parent and o.parent.name in keep) or (surf and surf.name in keep)):
+                keep.add(o.name)
+                grew = True
+    hidden = [o for o in scene_obs if o.name not in keep]
+    half = (mx - mn) / 2
+    label = label or part.replace(".", "_")
+    d = run_dir(run_id, "review")
+    out = []
+    try:
+        for o in hidden:
+            o.hide_render = True
+        for v in views:
+            path = os.path.join(d, f"{label}_part_{v.lower()}.png")
+            look = VIEWS[v.upper()].to_matrix() @ Vector((0, 0, -1))
+            depth = sum(abs(look[i]) * half[i] for i in range(3)) + 0.3 * radius  # slack for eyes, noses
+            out.append(render_view(path, sorted(keep), v, engine=engine, res=res, samples=samples,
+                                   center=tuple(center), radius=radius, time_limit=time_limit, clip_to=depth))
+    finally:
+        for o in hidden:
+            o.hide_render = False
+    sheet = contact_sheet([o["path"] for o in out], os.path.join(d, f"{label}_part_sheet.png"), cols=len(out))
+    return {"part": part, "objects": sorted(keep), "bounds_from": source,
+            "bbox_m": [[round(c, 4) for c in mn], [round(c, 4) for c in mx]],
+            "sheet": sheet["path"], "sheet_layout": " | ".join(v.lower() for v in views),
+            "caption": caption([{"label": v.lower(), "camera": o.get("camera")} for v, o in zip(views, out)]),
+            "renders": [o["path"] for o in out], "cached": all(o.get("cached") for o in out)}
 
 
 def silhouette_sheet(run_id, label, names, res=384):

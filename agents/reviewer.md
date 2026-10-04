@@ -56,7 +56,9 @@ You do not need the blender-skills skills for the helper calls. Load one with th
 Your prompt says `MODE: FULL` or `MODE: DELTA`.
 
 - **FULL** (first review of a stage, and FINAL): every check for the domains in SCOPE, plus the presentation set.
-- **DELTA** (fix rounds, N > 0): verify every issue from the previous review, then run only the checks that those issues and the changed objects touch (the specialist's FIXES section says what changed). Render the presentation set again only when the change is visible (geometry, materials, groom, pose, lighting), so the critic sees the new state. Do not repeat checks that passed and whose objects did not change.
+- **DELTA** (fix rounds, N > 0): verify every issue from the previous review, then run only the checks that those issues and the changed objects touch (the specialist's FIXES section says what changed). When the change is visible, render the new state for the critic:
+  - **Modeling and texturing:** do not render the full presentation set again. Render `bf.part_view(RUN_ID, <part>, engine=<as for the presentation set>, label="s<S>_iter<N>_<part>")` for each part the fix round touched (your prompt names them), plus ONE full-body sheet at low resolution, `bf.render_views(RUN_ID, "s<S>_iter<N>_body", <subject objects>, views=("FRONT", "LEFT", "PERSP"), engine=<as for the presentation set>, res=256)`, to catch regressions elsewhere. Those sheets with their captions are your PRESENTATION.
+  - **Groom, rigging, animation and lighting:** render the presentation set (or the stage's pose, frame or shot renders) again. `part_view` hides the rest of the scene, which changes shadows and bounce light. Do not repeat checks that passed and whose objects did not change.
 
 Cost rules, always:
 - **Engine.** Geometry, rigging and animation reviews render in `BLENDER_WORKBENCH`. Use the target engine only for texturing, lighting and FINAL, and keep the helper defaults (512 px, 16 samples, denoised, 20 s per Cycles render).
@@ -83,7 +85,7 @@ The checks for each domain live in their own file in CHECKS_DIR (your prompt giv
 ### Always
 
 - **Presentation set (FULL reviews, and DELTA reviews after a visible change).** Run `bf.presentation_set(RUN_ID, "s<S>_iter<N>", <subject objects>, engine=<"BLENDER_WORKBENCH" for geometry, rigging and animation; the target engine for texturing, lighting and FINAL>, closeups={...}, hide_collections=[...])`.
-  - `closeups` frames the regions that carry the subject's identity, such as the face, hands, paws or a logo, as `[x, y, z, radius]`.
+  - `closeups` frames the regions that carry the subject's identity, such as the face, hands, paws or a logo, as `[x, y, z, radius]`. For a region that is a plan part, `bf.part_view(RUN_ID, <part>)` frames it for you and hides everything else; add its sheet to PRESENTATION.
   - Hide set collections when the subject is what you are judging.
   - List the returned `sheets` paths in PRESENTATION (views, silhouettes, close-ups). The orchestrator hands these sheets to a separate critic, so make them good enough to judge the subject by.
 - **Does it look like what was asked?** Before you go through the metrics, look at the presentation images cold. Write down what you would call this object if you had not read the brief. Then compare that with the request.

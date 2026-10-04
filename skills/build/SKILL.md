@@ -188,7 +188,7 @@ Spawn a fresh `blenderflow:reviewer` for every review. A fresh reviewer has no a
 - iteration number `N` (0 for the first review, 1 to 3 after fixes)
 - HELPER, MODEL_HELPER and ASSET_HELPER paths, and RUN_ID
 - for modeling: the plan path (`<run_dir>/plan.json`) and the journal path (`<run_dir>/modeling_journal.md`)
-- for N > 0: the previous review report, so the reviewer verifies each earlier issue
+- for N > 0: the previous review report, so the reviewer verifies each earlier issue, and the parts the fix round touched
 
 Wait for the reviewer's result the same way: no polling.
 
@@ -197,7 +197,7 @@ Parse the result. It must start with `VERDICT:`. If it does not match the contra
 ### 3b+. Critic
 
 Once the reviewer is done, spawn a fresh `blenderflow:critic`. Its prompt holds only:
-- the reviewer's PRESENTATION sheet paths with their layouts, plus the stage's key renders (for the shot stage, the final image). In a DELTA review without a visible change the PRESENTATION line says "unchanged": skip the critic for that round and keep its previous verdict.
+- the reviewer's PRESENTATION sheet paths with their layouts and captions, plus the stage's key renders (for the shot stage, the final image). In a DELTA review of modeling or texturing these are the `part_view` sheets of the touched parts plus one low-res full-body sheet. In a DELTA review without a visible change the PRESENTATION line says "unchanged": skip the critic for that round and keep its previous verdict.
 - for modeling, after the blind-read line: the accepted reference images, if any
 - with research on, after the blind-read line: 2 or 3 of the picked real photos, labelled as real photos of the subject (for every stage, not only modeling: they are the standard for "realistic" in materials, fur, rig poses and motion too)
 - the stage and the domains built so far
@@ -231,6 +231,7 @@ The budget per stage is up to **3 fix iterations**, so up to **4 reviews** per s
 2. Send the full review report to the **same specialist** with `SendMessage`, using the recorded agent id. The specialist resumes with its whole context. The message says:
    "Fix round K of 3. The review below is authoritative. Fix every BLOCKER, then every MAJOR. Fix a MINOR issue only when it is quick and in a part you are changing anyway. Do not rebuild from scratch unless an issue requires it. Return an updated COMPLETION REPORT with a FIXES section: one line per issue, marked fixed or not fixed with a reason."
    Point the specialist at the reviewer's evidence JSON for each measured issue, so it re-measures with the reviewer's method. When a later review shows that a "fixed" claim did not hold, say so in the next fix message, with both numbers.
+   Name the parts each issue touches (plan part or vertex-group names, such as `head` or `hand.L`). The specialist checks its fix with `bf.part_view(RUN_ID, <part>)`, and the DELTA reviewer renders the same parts.
 3. End your turn. The notification wakes you when the specialist is done.
 4. Review again (3b) with N = K.
 5. **Regression rollback.** Roll back if either of these holds:

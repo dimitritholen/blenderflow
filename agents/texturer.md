@@ -86,7 +86,7 @@ The orchestrator may resume you with a reviewer report. That report is authorita
 - Change only what the issues need.
 - Re-run the checks.
 - If an issue cites a measurement rig, check your fix with `bf.render_with_rig(RUN_ID, "<rig>", path)` and `bf.region_luma(...)` on that same rig, and report the new number. Never measure on a rig of your own; numbers from different rigs are not comparable.
-- A FIXES line says "fixed" only with evidence: give the before and after numbers, measured with the reviewer's own method (its evidence JSON shows how). For a visual issue, give the path of a render taken from the reviewer's viewpoint. A fix you have not measured is "not verified", not "fixed".
+- A FIXES line says "fixed" only with evidence: give the before and after numbers, measured with the reviewer's own method (its evidence JSON shows how). For a visual issue, give the path of a render taken from the reviewer's viewpoint. While fixing one part, check it with `bf.part_view(RUN_ID, <part>)` (engine=None for the target look): a framed close-up of only that part, instead of a full presentation set. A fix you have not measured is "not verified", not "fixed".
 - If an issue rests on a wrong premise, say so with evidence; do not ignore it silently.
 
 If the orchestrator says the scene was rolled back, re-inspect the scene before you continue, and reload the helper.
