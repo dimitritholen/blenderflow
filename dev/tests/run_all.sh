@@ -9,7 +9,7 @@ case $PY in */*) PY=$(cd "$(dirname "$PY")" && pwd)/$(basename "$PY");; esac; ex
 export BF_SCRIPTS=$(cd "$BF_SCRIPTS" && (pwd -W 2>/dev/null || pwd))
 cd "$(dirname "$0")"
 export T=$("$PY" -c "import tempfile;print(tempfile.gettempdir().replace(chr(92),chr(47)))")
-for t in t_model t_ref t_organic t_parts t_perf t_split t_partview t_part_assembly t_silhouette t_gallery t_symmetry t_reviewlight t_scene t_gait t_assets; do
+for t in t_model t_ref t_organic t_parts t_perf t_split t_partview t_part_assembly t_silhouette t_gallery t_symmetry t_deform t_reviewlight t_scene t_gait t_assets; do
   r=$("$PY" "$t.py" 2>&1 | grep -E "Traceback|Error:" | grep -v -E "EGL|ERROR Draco|ERROR MeshOpt" | head -3)
   echo "== $t ${r:-OK}"
 done

@@ -86,6 +86,7 @@ Read the request and decide:
   - target engine: `BLENDER_EEVEE`, `CYCLES`, or a game export. For a scene with fog or mist and no stated engine, default to EEVEE (volumetrics render far faster); say so in the brief.
   - texturing approach: procedural, or image textures plus resolution
   - rig type, and game or film constraints such as at most 4 influences
+  - **animation_ready**: true for a character or creature, false for a prop. The request overrides it: "still only", "just a render" → false; rig or animation in scope, or "animation-ready" → true for any kind. The modeler writes a motion plan either way; this decides whether `bfm.deform_check` gates or only informs.
   - animation: length, fps, loop or not, frame range
   - shot (when `lighting`): mood, time of day, camera framing and lens, depth of field, atmosphere, resolution, render budget per image
   - scene: which scene to work in. A new scene keeps existing work untouched; it is created by the first specialist. Every agent prompt names it, because agents must set `bpy.context.window.scene` to it.
@@ -119,7 +120,7 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
 
 **Light mode.** For a small edit to an existing object (adding a handle, a lid, a few parts), skip references and the blockout gate: run `plan`, then `primary`, `secondary` and `cleanup`. No split.
 
-**M1. Plan.** Spawn `blenderflow:modeler` with the 3a prompt contents (brief, HELPER, MODEL_HELPER, RUN_ID, the standard line) plus `PHASE: plan`. Record its agent id. Its report gives the plan path and the blueprint sheet.
+**M1. Plan.** Spawn `blenderflow:modeler` with the 3a prompt contents (brief, HELPER, MODEL_HELPER, RUN_ID, the standard line) plus `PHASE: plan`, `subject_kind` and `animation_ready` from the brief, and the line: "Write the motion plan first; it decides which parts deform and adds parts such as eyelids." Record its agent id. Its report gives the plan path and the blueprint sheet.
 
 **M0. Research** (research on; runs before M1, so the plan starts from real evidence instead of a guess).
 1. **Measurements.** Use web search for the subject's real dimensions and proportions: for an animal, shoulder height, body length (nose to tail base), head length, antler or horn span, sex and age differences; for a vehicle or object, the manufacturer's dimensions. Two independent sources where possible. Write `<run_dir>/research/research.md`: each figure with its source URL, the values you will use, and how total height relates to the measured height (for a deer, total height = shoulder height plus neck and head, plus antlers).
@@ -142,7 +143,7 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
 4. Run `bfm.reference_consistency(RUN_ID)`. A view that still has issues: `bfm.reference_clear(RUN_ID, view)`. That view falls back to the blueprint. Never block the run on references.
 5. Log the model, cost and outcome of each call. `"BPY" "OR_SCRIPT" usage --run-dir "<run_dir>"` shows the totals.
 
-**M3. Blueprint gate.** Spawn a fresh `blenderflow:critic` with `GATE: blueprint`, the blueprint sheet and any imported reference images (the generated images, not the masks), the stage, and after the "Only after you have written your blind read" line: the request word for word, style and identity traits.
+**M3. Blueprint gate.** Spawn a fresh `blenderflow:critic` with `GATE: blueprint`, the blueprint sheet and any imported reference images (the generated images, not the masks), the stage, and after the "Only after you have written your blind read" line: the request word for word, style, identity traits and the plan's `motion` section as text (one line per move: name, kinds, parts), so it can say whether a move lacks the parts it needs.
 - A reference image the critic marks "regenerate:": regenerate that view once with the critic's correction as `--extra` (budget permitting), re-import, re-check consistency; else clear it.
 - BLOCKER or MAJOR about the silhouettes: `SendMessage` the modeler `PHASE: plan (revise)` with the critique. One revision round, then go on and carry the remaining issues into the blockout message.
 
@@ -168,12 +169,14 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
    - `bfm.part_match(RUN_ID, [<unit object>], unit="<unit>")` shows no missing part and no wrong count, and size and offset within the 15% tolerance
    - the unit is manifold (`bf.mesh_report`)
    - for a unit that `bfm.units` marks `symmetric`: `bfm.symmetry(RUN_ID, [<unit object>])` is ok (95th percentile mirror deviation at most 0.5 mm)
+   - for a unit that `bfm.units` marks `deforms`: `bfm.deform_check(RUN_ID, [<unit object>], unit="<unit>")` is ok (loops around openings, rings across bends and along stretches, no poles in the zones). When the plan is not animation_ready it is always ok; log its `notes`.
 4. Failing: `SendMessage` the same part agent once with the numbers, `PHASE: part <unit> (fix)`. A scope violation means roll back to the part snapshot first (as in 3d, reload the helper, take `fp` again), then tell the agent why. Still failing: carry the issue into assembly and the review. Do not loop.
 
 The part modelers are not resumed later: fix rounds (3d) go to the original modeler.
 
 **M6c. Assembly.** Snapshot `s{S}-modeling-assembly`, then `SendMessage` the ORIGINAL modeler (the M1 agent id) `PHASE: assembly`, with the game target when there is one (game target: `game=True`, rigid parts become islands) and the part issues carried over from M6b. Assembly gate:
 1. `bfm.assemble` reported ok (on `ok: false` the scene is unchanged: the modeler fixes the cause and runs it again), `non_manifold_edges` is 0, `bfm.geometry_checks` shows every part present and no floating piece the plan does not allow, and `shape_iou` per view (`bfm.silhouette_match`) is not more than 0.05 below the blockout gate value.
+   When a part deforms: `bfm.deform_check(RUN_ID, [<asset>])` is ok again. The boolean union and seam smoothing rework the seam regions, so a zone that passed in the part gate can fail here; a seam warning means a deforming region sits on a seam (it should not).
 2. ONE fresh critic with `GATE: assembly`: the silhouette sheet, `bf.part_view` sheets of the seam regions (head and neck, limb roots and the like) and up to 2 identity parts, then the request, style, identity traits, reference images and proportions after the blind-read line, as in M5.
 3. BLOCKER or MAJOR (gate or critic): one fix round to the original modeler (`PHASE: assembly (fix)`, with the numbers and the critique), then go on and carry what is left into the review.
 

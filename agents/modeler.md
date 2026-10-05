@@ -97,6 +97,14 @@ Do not build geometry yet.
 When your prompt includes research (`research.md`, real photos, redrawn side and front views), plan from it, not from memory: the height comes from the measurements, proportions from the redrawn side view, anatomy (where the joints sit, how the neck leaves the chest, the shape of the head) from the photos. Put the measured figures in the part boxes. `Read` the photos before you write a single number, and list in `notes` which photo each part follows. Inspect the scene, then write the plan with `bfm.save_plan(RUN_ID, plan)`. It validates the plan, draws the blueprint guides and writes a blueprint sheet. Fix every error it returns.
 
 - `dimensions_m`: width (X), depth (Y), height (Z) of the whole asset, from the brief or from real objects of this type. The subject faces -Y (towards the front camera) and stands on Z = 0, centred on X and Y, unless the brief says otherwise.
+- `subject_kind`: `"character"`, `"creature"`, `"prop"` or `"scene"`.
+- `animation_ready` (optional): the brief's value when it sets one ("still only": false; rig or animation in scope, or "animation-ready": true). Default: true for a character or creature, false for a prop. When false, `bfm.deform_check` only informs.
+- `motion`: write it first, before you finalise the parts, because it adds parts. List the subject's natural moves, every subject, even a still: `{"name": "blink", "deforms": ["blink"], "parts": ["eyelid.L", "eyelid.R"], "requires": [...]}`.
+  - `deforms` kinds: `smile`, `open`, `blink`, `bend`, `squash`, `twist`, `stretch`, `other`. A retract is `stretch`, plus `bend` when it curls.
+  - `parts`: the parts the move deforms. `requires`: extra parts it needs that do not deform themselves (an inner mouth).
+  - A snail: the neck stretches and retracts into the shell, the eye stalks extend, retract and bend, the eyelids blink, the mouth smiles and opens. A person: shoulders, elbows, wrists, hips, knees and ankles bend, the spine twists, a walk cycle, a blink, the mouth.
+  - A blink needs eyelid parts (a part named `*lid*`); a mouth that opens needs lip or inner-mouth parts. Add them to `parts` now.
+  - `save_plan` copies each move's kinds onto its parts as `deforms`, and refuses a move that names an unknown part or a blink without an eyelid.
 - `parts`: every part with its `technique`, the `traits` it carries, and where it goes:
   - `bbox_m`: `[[xmin, ymin, zmin], [xmax, ymax, zmax]]` in world metres. Required, except for boolean cut-outs. This is your measured target per part; the checks compare the model against it.
   - `count`: how many separate instances (4 legs, 8 spokes, 2 ears when both are in one part). `bbox_m` then spans all of them. Prefer one part per side for paired parts (`ear.L`, `ear.R`).
@@ -104,6 +112,7 @@ When your prompt includes research (`research.md`, real photos, redrawn side and
   - `assembly`: `"join"` (default) or `"rigid"`. Join parts are merged into the body mesh at assembly. Rigid parts stay separate objects.
   - `symmetric` (optional): set `false` on a part that is deliberately one-sided (a spiral shell, a sword on one hip). A unit whose box is centred on X = 0 and has no such part counts as symmetric (`bfm.units`), and its part gate checks it with `bfm.symmetry`.
   - `unit`: the group the part is refined in after the blockout (default: the part's own name). A unit may not mix join and rigid parts.
+  - `deform_region` (optional, on a part that deforms around an opening): `{"center": [x,y,z], "axis": [x,y,z], "radius": r, "inner_radius": r0}` in world metres. `center` is the opening (mouth slit, eye), `axis` points out of the face, `radius` reaches over the loops around it, `inner_radius` is the opening itself. Defaults: the part's box centre, the facing (-Y), half the box across the axis, a quarter of the radius. Set it when the part's box is not centred on the opening. The zone is a circle: for a mouth slit, centre it on the slit, set `inner_radius` to about half the opening's height and `radius` to about half the width of the outermost loop, and keep the nostrils and other features outside it.
 - Choosing `assembly` and `unit`:
   - Organic parts that flow into each other (head, body, limbs, eye stalks) are `join`. Accessories that never bend and sit on the body (a helmet, a weapon, a backpack, buttons) are `rigid`.
   - Mirrored pairs share a unit (`eye.L` + `eye.R` -> unit `"eyes"`). Tiny parts that only make sense with their host (a nostril) share the host's unit.
@@ -120,6 +129,12 @@ When your prompt includes research (`research.md`, real photos, redrawn side and
 - Model in the pose of the references: a T-pose or A-pose for characters, a neutral standing pose for animals. Keep the limbs straight and apart, so the rigger can weight them cleanly.
 - Split the triangle budget across parts in the plan (`notes`: "head 1200 tris") and spend it where the silhouette and the deforming joints need it: 3 loops around each joint that bends, fewer on rigid parts.
 - Joints that bend need edge loops across them: use `loop_cut` at each joint height on the limb part, and check with `bf.topology_report` (joint list from your plan).
+- Animation-ready (`animation_ready` true):
+  - A deforming part (any part with `deforms`) is never voxel-remeshed, decimated or boolean-unioned without retopology afterwards. A remesh gives hundreds of poles and no edge flow: fine for a still, useless for a smile.
+  - Build face openings (mouth, eyelids) with concentric edge loops: inset rings around the opening, 3 loops, no poles inside the ring zone. A smile carved as a displaced groove does not deform.
+  - Bend and twist parts get 2 to 3 edge rings at 0.1 to 0.4 of their length from the base; stretch parts get at least 4 evenly spaced rings over 0.1 to 0.9 of their length.
+  - Keep a deforming region off a unit seam: plan the unit boxes so the seam falls elsewhere.
+  - Check with `bfm.deform_check(RUN_ID, [objects])`. Each row names the part, its kind, the loops or rings, the poles, and `why`; joint rows carry a `joint` you can pass to `bf.topology_report`.
 - For a game target, keep it one mesh where possible (or one per material), with applied transforms and no live modifiers except Mirror until cleanup.
 - After assembly the organic body is one mesh. Rigid parts (helmet, weapon) are separate objects parented to `<Asset>`, or separate islands of it for game targets. That is by design, not a defect.
 
@@ -158,6 +173,7 @@ You are a fresh modeler for one unit. Your prompt names the unit, its object (`<
 - Keep the unit closed and manifold.
 - A symmetric unit (`bfm.units(RUN_ID)` says `symmetric: true`): model the +X half only and keep a live `bfm.mirror(name, "X")` with clipping while you work; apply it before you report, so the unit object is a plain mesh. The gate runs `bfm.symmetry(RUN_ID, [<unit object>])` and fails above 0.5 mm (95th percentile).
 - Keep the vertex groups of the unit's parts on new geometry; re-assign after every extrude.
+- A unit with deforming parts (`bfm.units` says `deforms: true`): check it with `bfm.deform_check(RUN_ID, [<unit object>], unit="<unit>")` before you report. The gate runs the same call.
 - Look with `bf.part_view(RUN_ID, <part>, names=[<unit object>])` and `bfm.step_sheet` on the unit object. Measure with `bfm.part_match(RUN_ID, [<unit object>], unit="<unit>")` (without `unit=` every other unit's parts show as missing). `silhouette_match` numbers are for the whole asset: do not chase them per unit.
 
 Report with the PHASE REPORT, including the SCOPE line. `PHASE: part <unit> (fix)` resumes you with the gate's numbers: change only what they name.
@@ -168,12 +184,13 @@ Run `bfm.assemble(RUN_ID, ...)`. Choose `seam_width` (smaller for small parts) a
 
 - On `ok: false`, read which units and parts failed. Fix those unit objects (usually: increase the overlap, close holes, fix normals) and retry. Nothing in the scene changes on a failed attempt.
 - On `ok: true`, check `bfm.geometry_checks`, `bfm.silhouette_match` (at or above the blockout gate values), `bf.mesh_report`, and `bf.part_view` of every seam region. Smooth or pull away residual creases at the seams.
+- The union and seam smoothing change the seam regions: rerun `bfm.deform_check(RUN_ID, [<asset>])` when the plan has deforming parts. A seam warning means a deform zone sits on a seam; fix its loops by hand.
 
 Report with the PHASE REPORT, including the SEAMS line. `PHASE: assembly (fix)` resumes you with the gate's numbers and the critique. From here on you own the assembled model: review fix rounds come to you, not to the part modelers.
 
 ### PHASE: cleanup
 
-Get the mesh ready for the next stage, to the standards below. Decide for each modifier whether to keep or apply it (Mirror: apply before rigging or UVs, unless the brief wants it live). Run `bf.mesh_report`, and `bf.topology_report` for anything that will deform. Then return the COMPLETION REPORT.
+Get the mesh ready for the next stage, to the standards below. Decide for each modifier whether to keep or apply it (Mirror: apply before rigging or UVs, unless the brief wants it live). Run `bf.mesh_report`, `bf.topology_report` for anything that will deform, and `bfm.deform_check` when the plan has deforming parts. Then return the COMPLETION REPORT.
 
 ## Modeling standards
 
@@ -232,6 +249,7 @@ PARTS: <part: technique>, ...
 TRAITS: <trait: part(s), built yes/partly/not yet>
 MATCH: <front shape_iou / iou, side shape_iou / iou, or "n.a." in the plan phase and in part phases>
 GEOMETRY: <geometry_checks: part issues and floating pieces, or "clean">
+DEFORM: <deform_check for the deforming parts in this phase's scope, or "n.a." (plan, blockout, nothing deforms)>
 SCOPE: <part phases only: the part_scope_check result (ok, or the violations)>
 SEAMS: <assembly only: seam_verts, non_manifold_edges, floating>
 EVIDENCE: <step sheet path(s), diff image paths, blueprint sheet path>
@@ -247,6 +265,7 @@ BUILT: <one or two lines>
 OBJECTS: <name (type, tris, dimensions m)>, ...
 COLLECTION: <name>
 CHECKS: <mesh_report summary: manifold / normals / loose / doubles / scale / origin>
+DEFORM: <deform_check: failing parts and why, "clean", or "informational (not animation_ready)">
 MATCH: <silhouette_match front and side: shape_iou / iou, and the target source (reference or blueprint)>
 GEOMETRY: <geometry_checks: part issues and floating pieces, or "clean">
 PLAN: <run_dir>/plan.json — parts and traits as planned, or what changed and why

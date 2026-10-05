@@ -55,9 +55,15 @@ TECHNIQUES = ("box", "primitive", "revolve", "tube", "skin", "boolean", "geometr
 VIEW_KEYS = {"front": "FRONT", "side": "LEFT", "top": "TOP"}
 ALL = "*"  # part= value for a deliberate whole-mesh operation
 ASSEMBLY = ("join", "rigid")  # how a part comes back into the asset after per-unit refinement
+DEFORMS = ("smile", "open", "blink", "bend", "squash", "twist", "stretch", "other")  # parts[].deforms, motion
+JOINT_DEFORMS = ("bend", "twist")  # deform_check: edge rings across a joint near the part's base
+# "stretch": evenly spaced rings along the whole part; every other kind: loops around an opening
+SUBJECT_KINDS = ("character", "creature", "prop", "scene")  # plan subject_kind
+ALIVE = ("character", "creature")  # subject kinds that are animation_ready unless the plan says otherwise
 UNIT_TAG = "bf_unit"  # custom property on a unit object (part_split): its unit
 ASSET_TAG = "bf_asset"  # custom property on a unit object: the asset it belongs to
 REF_COLLECTION = "BF_Blockout_Ref"  # the split blockout, kept out of the scene
+SEAM_ATTR = "bf_seam"  # INT point attribute on the assembled mesh: 1 where faces of two units meet
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CTX = {"run_id": None, "phase": None}
 
@@ -1063,11 +1069,130 @@ def _tag_guide(ob):
     return ob
 
 
+def _deform_errors(p):
+    """save_plan's check of a part's optional ``deforms`` and ``deform_region``."""
+    errs = []
+
+    def num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    d = p.get("deforms")
+    if "deforms" in p and (not isinstance(d, list) or any(x not in DEFORMS for x in d)):
+        errs.append(f"deforms must be a list of {DEFORMS}")
+    if "deform_region" not in p:
+        return errs
+    r = p["deform_region"]
+    if not isinstance(r, dict):
+        return errs + ["deform_region must be {center, axis, radius, inner_radius} (every key optional)"]
+    extra = sorted(set(r) - {"center", "axis", "radius", "inner_radius"})
+    if extra:
+        errs.append(f"deform_region has unknown keys {extra}")
+    for k in ("center", "axis"):
+        if k in r and not (isinstance(r[k], list) and len(r[k]) == 3 and all(num(v) for v in r[k])):
+            errs.append(f"deform_region.{k} must be [x, y, z]")
+        elif k == "axis" and k in r and not any(r[k]):
+            errs.append("deform_region.axis must not be zero")
+    if "radius" in r and not (num(r["radius"]) and r["radius"] > 0):
+        errs.append("deform_region.radius must be a positive number (metres)")
+    if "inner_radius" in r and not (num(r["inner_radius"]) and r["inner_radius"] >= 0):
+        errs.append("deform_region.inner_radius must be a number of at least 0 (metres)")
+    elif num(r.get("radius")) and num(r.get("inner_radius")) and r["inner_radius"] >= r["radius"]:
+        errs.append("deform_region.inner_radius must be smaller than radius")
+    return errs
+
+
+def animation_ready(plan):
+    """Whether deform_check gates this plan: ``animation_ready`` when the plan sets it, else
+    true for a character or creature and false for a prop or scene. A plan without
+    subject_kind (older plans) is animation_ready only when a part lists ``deforms``."""
+    if isinstance(plan.get("animation_ready"), bool):
+        return plan["animation_ready"]
+    if plan.get("subject_kind") in SUBJECT_KINDS:
+        return plan["subject_kind"] in ALIVE
+    return any(p.get("deforms") for p in plan.get("parts", []))
+
+
+def _motion_check(plan, names, errors, warnings):
+    """save_plan's check of subject_kind, animation_ready and the motion plan.
+
+    Appends to errors and warnings; returns a copy of the plan in which every part a move
+    names carries the move's kinds as ``deforms`` (deform_check reads those).
+    """
+    import copy
+    kind = plan.get("subject_kind")
+    if kind is None:
+        warnings.append(f"no subject_kind (one of {SUBJECT_KINDS}): animation_ready falls back to "
+                        f"{animation_ready(plan)}; set it")
+    elif kind not in SUBJECT_KINDS:
+        errors.append(f"subject_kind must be one of {SUBJECT_KINDS}")
+    if "animation_ready" in plan and not isinstance(plan["animation_ready"], bool):
+        errors.append("animation_ready must be true or false")
+    motion = plan.get("motion")
+    if motion is None:
+        warnings.append("no motion plan: list the subject's natural moves under 'motion' "
+                        "(it decides which parts deform and which extra parts, such as eyelids, are needed)")
+        motion = []
+    elif not isinstance(motion, list):
+        errors.append("motion must be a list of moves {name, deforms, parts, requires}")
+        motion = []
+    derived = {}
+    for i, m in enumerate(motion):
+        if not isinstance(m, dict):
+            errors.append(f"motion[{i}] must be {{name, deforms, parts, requires}}")
+            continue
+        label = m.get("name") if isinstance(m.get("name"), str) and m["name"].strip() else None
+        if label is None:
+            errors.append(f"motion[{i}] needs a name (\"blink\", \"neck retract\")")
+            label = f"motion[{i}]"
+        kinds = m.get("deforms")
+        if not isinstance(kinds, list) or not kinds or any(k not in DEFORMS for k in kinds):
+            errors.append(f"move '{label}': deforms must be a non-empty list of {DEFORMS}")
+            kinds = []
+        moved = m.get("parts")
+        if not isinstance(moved, list) or not moved:
+            errors.append(f"move '{label}': parts must list the parts it deforms")
+            moved = []
+        req = m.get("requires", [])
+        if not isinstance(req, list):
+            errors.append(f"move '{label}': requires must be a list of part names")
+            req = []
+        for n in moved + req:
+            if n not in names:
+                errors.append(f"move '{label}' names unknown part '{n}': add the part to the plan")
+        both = [str(n).lower() for n in moved + req]
+        if "blink" in kinds and not any("lid" in n for n in both):
+            errors.append(f"move '{label}' blinks but names no eyelid part: plan eyelid parts "
+                          "(eyelid.L, eyelid.R) and list them in its parts")
+        if "open" in kinds and "mouth" in label.lower() and not any("lip" in n or "inner" in n for n in both):
+            warnings.append(f"move '{label}' opens a mouth but names no lip or inner-mouth part: "
+                            "plan them (lips.upper, mouth_inner) so the opening has loops to open")
+        for n in moved:
+            if isinstance(n, str):
+                derived.setdefault(n, set()).update(k for k in kinds if k in DEFORMS)
+    out = copy.deepcopy(plan)
+    for p in out.get("parts", []):
+        if "name" not in p:
+            continue
+        want = derived.get(p["name"])
+        if want is not None:
+            if "deforms" in p and isinstance(p["deforms"], list) and set(p["deforms"]) != want:
+                errors.append(f"part {p['name']}: deforms {p['deforms']} disagree with the motion plan "
+                              f"{sorted(want)}; drop the part's deforms or fix the moves")
+            p["deforms"] = [k for k in DEFORMS if k in want]
+        elif p.get("deforms") and plan.get("motion") is not None:
+            errors.append(f"part {p['name']}: deforms {p['deforms']} but no move in the motion plan names it")
+        if "deform_region" in p and not p.get("deforms"):
+            warnings.append(f"part {p['name']} has a deform_region but no deforms: deform_check() skips it")
+    return out
+
+
 def save_plan(run_id, plan):
     """Validate and store the modeling plan, draw the blueprint guides and a blueprint sheet.
 
     plan = {
       "subject": "rabbit", "style": "stylised",
+      "subject_kind": "creature",  # character | creature | prop | scene (missing: a warning, for old plans)
+      "animation_ready": true,     # optional; default true for a character or creature, false otherwise
       "dimensions_m": {"width": x-extent, "depth": y-extent, "height": z-extent},
       "facing": "-Y",            # the subject looks at the FRONT camera
       "parts": [{"name": "head", "technique": "skin", "traits": ["muzzle"],
@@ -1078,14 +1203,28 @@ def save_plan(run_id, plan):
                                       # (default: its own name; eye.L and eye.R can share "eyes")
                  "assembly": "join",  # optional: "join" (default) merges into the body mesh in
                                       # assemble(); "rigid" stays a separate object (hat, shell)
+                 "deforms": ["smile", "open"],  # optional: how the part must deform (rig or animation
+                                      # in scope): smile | open | blink | bend | squash | twist | other
+                 "deform_region": {"center": [x, y, z], "axis": [x, y, z], "radius": r, "inner_radius": r0},
+                                      # optional, world metres, every key optional: the opening (mouth
+                                      # slit, eye) the loops ring; see deform_check() for the defaults
                  "notes": "..."}],
       "identity_traits": {"long ears": ["ear.L", "ear.R"], ...},
+      "motion": [{"name": "blink", "deforms": ["blink"], "parts": ["eyelid.L", "eyelid.R"],
+                  "requires": []},   # optional extra parts the move needs (an inner mouth)
+                 {"name": "neck retract", "deforms": ["stretch", "bend"], "parts": ["neck"]}, ...],
       "outlines": {"front": [[x, z], ...], "side": [[y, z], ...], "top": [[x, y], ...] (optional)},
       "bbox_m": [[xmin, ymin, zmin], [xmax, ymax, zmax]]  (optional; default: bottom centre at origin)
     }
     Outlines are closed polygons in metres, world coordinates. Front is seen
     from -Y (x right, z up); side from -X (+y is LEFT in that view, so the face
     of a subject facing -Y is on the right).
+
+    motion: the subject's natural moves, written for every subject (a missing motion plan is a
+    warning, for old plans). Each move names the parts it deforms and how, in the ``deforms``
+    vocabulary; a retract is stretch (plus bend when it curls). Every part a move names gets the
+    union of its moves' kinds as ``deforms`` in the stored plan; a part's own ``deforms`` must
+    agree. Errors: unknown parts, a blink without an eyelid part (a part named *lid*).
     """
     if plan.get("kind") == "scene":
         return _save_scene_plan(run_id, plan)
@@ -1126,12 +1265,14 @@ def save_plan(run_id, plan):
         elif p.get("floating") and p.get("assembly", "join") == "join":
             warnings.append(f"part {p['name']} is floating but assembly join: assemble() puts it in the body "
                             "mesh as a loose island; mark it rigid to keep it a separate object")
+        errors += [f"part {p['name']}: {e}" for e in _deform_errors(p)]
     for u in _plan_units(plan):
         mixed = {pp.get("assembly", "join") for pp in plan.get("parts", [])
                  if "name" in pp and (pp.get("unit") or pp["name"]) == u["unit"]}
         if len(mixed) > 1:
             errors.append(f"unit {u['unit']} mixes join and rigid parts ({', '.join(u['parts'])}): "
                           "a unit is either merged into the body or kept separate")
+    plan = _motion_check(plan, names, errors, warnings)
     for trait, owners in plan.get("identity_traits", {}).items():
         if not owners:
             errors.append(f"identity trait '{trait}' has no part that builds it")
@@ -1143,7 +1284,7 @@ def save_plan(run_id, plan):
         if len(outl.get(v, [])) < 3:
             errors.append(f"outlines.{v} needs at least 3 points")
     if errors:
-        return {"ok": False, "errors": errors}
+        return {"ok": False, "errors": errors, "warnings": warnings}
 
     mn, mx = _plan_bbox(plan)
     span = max(mx - mn)
@@ -1195,7 +1336,8 @@ def save_plan(run_id, plan):
     bpy.context.view_layer.update()
     sheet = blueprint_sheet(run_id)
     _write_journal(f"- save_plan: {len(names)} parts, traits {list(plan['identity_traits'])}")
-    return {"ok": True, "plan": _p(path), "guides": created, "blueprint_sheet": sheet["path"], "warnings": warnings}
+    return {"ok": True, "plan": _p(path), "guides": created, "blueprint_sheet": sheet["path"],
+            "animation_ready": animation_ready(plan), "warnings": warnings}
 
 
 def _target_mask(run_id, plan, view, grid):
@@ -1991,7 +2133,7 @@ def geometry_checks(run_id, names, label="geo", unit=None):
 # --------------------------------------------------------------------------
 
 def _plan_units(plan):
-    """Units in plan order: [{"unit", "parts", "assembly", "bbox_m"}] (see units())."""
+    """Units in plan order: [{"unit", "parts", "assembly", "bbox_m", "symmetric", "deforms"}] (see units())."""
     out, by = [], {}
     for p in plan.get("parts", []):
         if "name" not in p:
@@ -2001,9 +2143,12 @@ def _plan_units(plan):
             u = p["name"]  # save_plan reports the bad value
         rec = by.get(u)
         if rec is None:
-            rec = by[u] = {"unit": u, "parts": [], "assembly": "rigid", "bbox_m": None, "symmetric": True}
+            rec = by[u] = {"unit": u, "parts": [], "assembly": "rigid", "bbox_m": None, "symmetric": True,
+                           "deforms": False}
             out.append(rec)
         rec["parts"].append(p["name"])
+        if p.get("deforms"):
+            rec["deforms"] = True
         if p.get("assembly", "join") != "rigid":
             rec["assembly"] = "join"
         if p.get("symmetric") is False:
@@ -2065,18 +2210,321 @@ def symmetry(run_id, names, axis="X", tol_mm=0.5, label="symmetry"):
     return out
 
 
+# --------------------------------------------------------------------------
+# deformation: can the parts the motion plan moves actually deform?
+# --------------------------------------------------------------------------
+
+def _part_holders(objs, part, dg):
+    """[(object, world bmesh with normals)] of the objects that hold ``part``: its vertex group
+    with weight, else objects named after it (as _part_geometry; a group that selects nothing,
+    say after a voxel remesh dropped the weights, falls back to the name). Caller frees."""
+    out = []
+    for ob in objs:
+        if ob.type != 'MESH':
+            continue
+        vg = ob.vertex_groups.get(part)
+        coll = bpy.data.collections.get(part)
+        by_name = (ob.name == part or ob.name.endswith("_" + part) or ob.name.startswith(part + "_")
+                   or (coll is not None and ob.name in coll.all_objects))
+        if vg is None and not by_name:
+            continue
+        bm = _world_bm(ob, dg)
+        bm.normal_update()
+        dl = bm.verts.layers.deform.active
+        held = by_name or (dl is not None and any(v[dl].get(vg.index, 0.0) >= 0.5 for v in bm.verts))
+        if held and len(bm.verts):
+            out.append((ob, bm))
+        else:
+            bm.free()
+    return out
+
+
+def _seam_verts(bm):
+    """Indices of the assembly seam vertices (assemble() marks them in ``bf_seam``); empty
+    before assembly."""
+    layer = bm.verts.layers.int.get(SEAM_ATTR)
+    return set() if layer is None else {v.index for v in bm.verts if v[layer]}
+
+
+def _edge_loop(e, limit):
+    """The edge loop through ``e``: (edges, verts in order, closed).
+
+    Walks through 4-valent manifold vertices, taking the edge that shares no face with the
+    edge it came in on, in both directions until it closes or stops at a pole or boundary.
+    """
+    def step(edge, v):
+        if v.is_boundary or len(v.link_edges) != 4:
+            return None
+        fs = set(edge.link_faces)
+        nxt = [x for x in v.link_edges if x is not edge and not fs.intersection(x.link_faces)]
+        return nxt[0] if len(nxt) == 1 else None
+
+    v0, v1 = e.verts
+    edges, verts, cur, v = [e], [v0], e, v1
+    while len(edges) <= limit:
+        if v is v0:
+            return edges, verts, True
+        verts.append(v)
+        cur = step(cur, v)
+        if cur is None or cur is e:
+            break
+        edges.append(cur)
+        v = cur.other_vert(v)
+    cur, v = e, v0  # open: walk the other way too, so every edge of it is seen once
+    while len(edges) <= limit:
+        cur = step(cur, v)
+        if cur is None or cur is e:
+            break
+        edges.append(cur)
+        v = cur.other_vert(v)
+    return edges, verts, False
+
+
+def _region_loops(holders, center, axis, radius, inner, seams):
+    """Loops, poles and edge alignment in the annulus inner..radius around ``center`` (projected
+    on the plane perpendicular to ``axis``), over the surface that faces along ``axis``."""
+    u = axis.orthogonal().normalized()
+    w = axis.cross(u)
+    lo, hi = math.sin(math.radians(15)), math.cos(math.radians(15))
+    loops = poles = zone_n = aligned = edges_n = seam_n = 0
+    pole_at = []
+    for ob, bm in holders:
+        zone = {}
+        for v in bm.verts:
+            d = v.co - center
+            x, y = d.dot(u), d.dot(w)
+            r = math.hypot(x, y)
+            # facing along the axis (within ~96 deg): the face, not the back of the head
+            if inner <= r <= radius and v.link_faces and v.normal.dot(axis) > -0.1:
+                zone[v.index] = math.atan2(y, x)
+        zone_n += len(zone)
+        seam_n += len(set(zone) & seams.get(ob.name, set()))
+        bm.verts.ensure_lookup_table()
+        for i in zone:
+            v = bm.verts[i]
+            if len(v.link_edges) != (3 if v.is_boundary else 4):
+                poles += 1
+                if len(pole_at) < 10:
+                    pole_at.append(_vec(v.co))
+        seen = set()
+        for e in bm.edges:
+            a, b = e.verts
+            if a.index not in zone or b.index not in zone:
+                continue
+            d = b.co - a.co
+            dp = d - axis * d.dot(axis)
+            mid = (a.co + b.co) / 2 - center
+            rad = mid - axis * mid.dot(axis)
+            if dp.length > 1e-9 and rad.length > 1e-9:
+                edges_n += 1
+                c = abs(dp.normalized().dot(rad.normalized()))
+                aligned += c >= hi or c <= lo
+            if e.index in seen:
+                continue
+            le, lv, closed = _edge_loop(e, len(bm.edges))
+            seen.update(x.index for x in le)
+            if not closed or any(v.index not in zone for v in lv):
+                continue
+            ang = [zone[v.index] for v in lv]
+            turn = sum((ang[(k + 1) % len(ang)] - ang[k] + math.pi) % (2 * math.pi) - math.pi
+                       for k in range(len(ang)))
+            if round(abs(turn) / (2 * math.pi)) == 1:
+                loops += 1
+    return {"concentric_loops": loops, "poles_in_zone": poles, "pole_examples": pole_at,
+            "zone_verts": zone_n, "seam_verts_in_zone": seam_n,
+            "alignment": round(aligned / edges_n, 3) if edges_n else None}
+
+
+def _part_axis(plan, p, reg):
+    """Main axis (base -> tip), length, base point and half extent across the axis of a part,
+    from its bbox_m: the longest box axis, pointing away from the asset centre
+    (deform_region.axis overrides the direction)."""
+    mn, mx = Vector(p["bbox_m"][0]), Vector(p["bbox_m"][1])
+    size = mx - mn
+    c = (mn + mx) / 2
+    if reg.get("axis"):
+        axis = Vector(reg["axis"]).normalized()
+    else:
+        k = max(range(3), key=lambda i: size[i])
+        axis = Vector([1.0 if i == k else 0.0 for i in range(3)])
+        amn, amx = _plan_bbox(plan)
+        if (c - (amn + amx) / 2).dot(axis) < 0:
+            axis = -axis
+    corners = [Vector((x, y, z)) for x in (mn.x, mx.x) for y in (mn.y, mx.y) for z in (mn.z, mx.z)]
+    t = [(q - c).dot(axis) for q in corners]
+    perp = max(((q - c) - axis * (q - c).dot(axis)).length for q in corners)
+    return axis, max(t) - min(t), c + axis * min(t), perp
+
+
+def _face_region(p, reg, facing):
+    """center, axis, radius, inner_radius of a face-type deform zone, with the defaults."""
+    bb = p.get("bbox_m")
+    axis = Vector(reg["axis"]).normalized() if reg.get("axis") else facing
+    center = Vector(reg["center"]) if reg.get("center") else (Vector(bb[0]) + Vector(bb[1])) / 2
+    if reg.get("radius"):
+        radius = reg["radius"]
+    else:
+        mn, mx = Vector(bb[0]), Vector(bb[1])
+        u = axis.orthogonal().normalized()
+        w = axis.cross(u)
+        corners = [Vector((x, y, z)) for x in (mn.x, mx.x) for y in (mn.y, mx.y) for z in (mn.z, mx.z)]
+        radius = 0.5 * max(max(q.dot(d) for q in corners) - min(q.dot(d) for q in corners) for d in (u, w))
+    return center, axis, radius, reg.get("inner_radius", 0.25 * radius)
+
+
+def deform_check(run_id, names, unit=None, label="deform", max_poles=0):
+    """Can the parts the plan deforms (parts[].deforms, derived from the motion plan) deform?
+
+    One row per part and check kind; unit: only that plan unit's parts (one unit object after
+    part_split). kind per deform:
+    * "face" (smile, open, blink, squash, other): the annulus around the part's deform_region
+      (default: centre = bbox_m centre, axis = the plan's facing (-Y), radius = half the
+      largest bbox extent across the axis, inner_radius = 0.25 x radius: the opening itself,
+      where poles are allowed). Only the surface facing along the axis counts, so the back of a
+      head never adds loops. concentric_loops: closed quad edge loops (walked through 4-valent
+      vertices, opposite edge) that lie entirely in the annulus and wind exactly once around
+      the centre. poles_in_zone: zone vertices of valence other than 4 (3 on a boundary).
+      alignment: share of zone edges within 15 deg of tangential or radial (information).
+      ok: concentric_loops >= 2 (3 recommended) and poles_in_zone <= max_poles.
+    * "joint" (bend, twist): a joint across the part near its base. Main axis = the longest
+      bbox_m axis, pointing away from the asset centre (a tail points back, a neck up);
+      head = base + 0.25 x length (deform_region.center overrides), reach = 0.15 x length, so
+      the band covers 0.1 to 0.4 of the length and stays off the cap or the body junction,
+      where poles are normal; radius = 1.5 x the half extent across the axis. Checked with
+      bf.topology_report(joints=[...]): ok with >= 2 rings and no pole in the band's core.
+    * "stretch": evenly spaced rings along the part: the same with head at mid-length and
+      reach 0.4 x length (0.1 to 0.9 of the length); ok with >= 4 rings and no core pole.
+    Joint and stretch rows carry ``joint`` in the format topology_report takes, so a reviewer
+    can rerun it. Both read the base mesh (topology_report); face rows the evaluated mesh.
+    seam_verts_in_zone: assembly seam vertices (assemble() marks them in the ``bf_seam``
+    attribute) inside the zone; a deforming region should not sit on a seam (warning).
+    animation_ready false (see animation_ready()): informational only, ok stays true and the
+    failures are listed under ``notes``. status per row: ok | fail | missing (no geometry).
+    Returns {ok, animation_ready, parts, warnings, notes, json}; saves <review_dir>/<label>.json.
+    """
+    plan = _load_plan(run_id)
+    bf = _bf()
+    objs = bf._objects(names)
+    ready = animation_ready(plan)
+    warnings = []
+    try:
+        facing = _axis_vec(plan.get("facing", "-Y"))
+        if facing.length < 1e-9:
+            raise ValueError
+    except (KeyError, ValueError, TypeError, AttributeError):
+        facing = Vector((0, -1, 0))
+        warnings.append(f"plan facing {plan.get('facing')!r} is not an axis: using -Y")
+    only = None
+    if unit is not None:
+        only = next((u["parts"] for u in _plan_units(plan) if u["unit"] == unit), None)
+        if only is None:
+            raise ValueError(f"plan has no unit '{unit}'")
+    dg = bpy.context.evaluated_depsgraph_get()
+    rows = []
+    for p in plan["parts"]:
+        kinds_of = p.get("deforms") or []
+        if not kinds_of or (only is not None and p["name"] not in only):
+            continue
+        kinds = [k for k, hit in (("face", any(k not in JOINT_DEFORMS and k != "stretch" for k in kinds_of)),
+                                  ("joint", any(k in JOINT_DEFORMS for k in kinds_of)),
+                                  ("stretch", "stretch" in kinds_of)) if hit]
+        reg = p.get("deform_region") or {}
+        holders = _part_holders(objs, p["name"], dg)
+        try:
+            seams = {ob.name: _seam_verts(bm) for ob, bm in holders}
+            for kind in kinds:
+                row = {"part": p["name"], "deforms": kinds_of, "kind": kind}
+                rows.append(row)
+                if not holders:
+                    row.update(status="missing", ok=False, why="no geometry for this part in the given objects")
+                    continue
+                if not p.get("bbox_m") and (kind != "face" or not (reg.get("center") and reg.get("radius"))):
+                    row.update(status="fail", ok=False, why="no bbox_m or deform_region to place the zone")
+                    continue
+                why = []
+                if kind == "face":
+                    center, axis, radius, inner = _face_region(p, reg, facing)
+                    m = _region_loops(holders, center, axis, radius, inner, seams)
+                    row.update(m)
+                    row["region"] = {"center": _vec(center), "axis": _vec(axis), "radius": _r(radius),
+                                     "inner_radius": _r(inner)}
+                    if m["zone_verts"] == 0:
+                        why.append("no vertices in the zone: check deform_region against the mesh")
+                    if m["concentric_loops"] < 2:
+                        why.append(f"{m['concentric_loops']} closed loop(s) around the opening, needs 2 "
+                                   "(3 recommended)")
+                    if m["poles_in_zone"] > max_poles:
+                        why.append(f"{m['poles_in_zone']} pole(s) in the loop zone (allowed {max_poles})")
+                    if not why and m["concentric_loops"] == 2:
+                        warnings.append(f"{p['name']}: 2 loops around the opening pass; 3 deform better")
+                else:
+                    if p.get("count", 1) > 1:
+                        warnings.append(f"{p['name']} ({kind}): count {p['count']}, so its bbox_m spans every "
+                                        "instance and the derived joint misses them; plan one part per instance")
+                    axis, length, base, perp = _part_axis(plan, p, reg)
+                    if kind == "joint":
+                        head = Vector(reg["center"]) if reg.get("center") else base + axis * (0.25 * length)
+                        reach, need = 0.15 * length, 2
+                    else:
+                        head, reach, need = base + axis * (0.5 * length), 0.4 * length, 4
+                    joint = {"name": p["name"], "head": _vec(head), "axis": _vec(axis), "reach": _r(reach),
+                             "radius": _r(reg.get("radius") or 1.5 * perp)}
+                    best = None
+                    for r in bf.topology_report([ob.name for ob, _ in holders], joints=[joint]):
+                        j = r["joints"][0]
+                        if best is None or j["band_verts"] > best["band_verts"]:
+                            best = j
+                    seam_n = 0
+                    for ob, bm in holders:
+                        bm.verts.ensure_lookup_table()
+                        for i in seams[ob.name]:
+                            d = bm.verts[i].co - head
+                            t = d.dot(axis)
+                            seam_n += abs(t) <= reach and (d - axis * t).length <= joint["radius"]
+                    row.update({"rings": best["rings"], "rings_needed": need, "band_verts": best["band_verts"],
+                                "poles_in_core": best["poles_in_bend_zone"],
+                                "poles_at_zone_edge": best["poles_at_zone_edge"],
+                                "seam_verts_in_zone": seam_n, "joint": joint})
+                    across = "bend" if kind == "joint" else "length"
+                    if best["rings"] < need:
+                        why.append(f"{best['rings']} edge ring(s) across the {across}, needs {need}")
+                    if best["poles_in_bend_zone"]:
+                        why.append(f"{best['poles_in_bend_zone']} pole(s) in the core of the zone")
+                if row.get("seam_verts_in_zone"):
+                    warnings.append(f"{p['name']} ({kind}): {row['seam_verts_in_zone']} assembly seam vertices "
+                                    "in the deform zone; a deforming region should not sit on a seam")
+                row.update(ok=not why, status="fail" if why else "ok", why="; ".join(why) or "ok")
+        finally:
+            for _, bm in holders:
+                bm.free()
+    failing = [r for r in rows if not r["ok"]]
+    notes = [] if ready else [f"{r['part']} ({r['kind']}): {r['why']}" for r in failing]
+    if not rows:
+        notes.append("no part in scope lists deforms (check the plan's motion section)")
+    out = {"ok": not failing or not ready, "animation_ready": ready, "parts": rows,
+           "warnings": warnings, "notes": notes}
+    path = os.path.join(bf.run_dir(run_id, "review"), f"{label}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=1)
+    out["json"] = bf._p(path)
+    _write_journal(f"- deform_check({label}): {len(failing)} of {len(rows)} failing"
+                   + ("" if ready else " (informational: not animation_ready)"))
+    return out
+
+
 def units(run_id):
     """The plan's refinement units, in plan order.
 
     A unit is what one modeler agent refines on its own after the blockout gate: the parts
     whose ``unit`` names it. Without ``unit`` every part is its own unit; a mirrored pair
     (eye.L / eye.R) or parts that must be shaped together share one.
-    Returns [{"unit", "parts", "assembly", "bbox_m", "symmetric"}]. symmetric: the unit's box is
+    Returns [{"unit", "parts", "assembly", "bbox_m", "symmetric", "deforms"}]. symmetric: the unit's box is
     centred on X = 0 (within 5% of its width) and no part sets ``symmetric: false`` (a spiral
     shell, a sword on one hip); such a unit is modelled as +X with a live Mirror and gated
     with symmetry(). assembly is "rigid" only when every
     part of the unit is rigid (save_plan refuses a unit that mixes join and rigid parts);
     bbox_m is the union of the parts' bbox_m, None when no part has one (boolean cut-outs).
+    deforms: a part of the unit lists ``deforms``; gate the unit with deform_check().
     """
     return _plan_units(_load_plan(run_id))
 
@@ -2398,6 +2846,8 @@ def assemble(run_id, asset=None, game=False, seam_smooth=0.5, seam_width=None, w
     The work is done on temporary copies: when the union fails, comes out non-manifold or
     loses a part that had vertices, nothing in the scene changes and ok is false with the
     units involved. On success the consumed unit objects are deleted.
+    The seam vertices (where faces of different units meet) are marked 1 in the INT point
+    attribute ``bf_seam``.
     Returns objects, part_presence ({part: vertex count with weight >= 0.5}), manifold,
     non_manifold_edges, floating (unexpected floating pieces, connectivity_report),
     seam_verts, seam_band_verts and warnings.
@@ -2501,7 +2951,11 @@ def assemble(run_id, asset=None, game=False, seam_smooth=0.5, seam_width=None, w
                 v[rdl][gidx(k)] = x
 
         # seam band: where faces of different units meet, smoothed with a fading weight
+        # new layers invalidate held BMVert references: add the seam mark before listing the seam
+        seam_layer = rbm.verts.layers.int.new(SEAM_ATTR)  # deform_check warns when a deform zone holds one
         seam = [v for v in rbm.verts if len({f[ul] for f in v.link_faces}) > 1]
+        for v in seam:
+            v[seam_layer] = 1
         mn = Vector((min(v.co.x for v in rbm.verts), min(v.co.y for v in rbm.verts), min(v.co.z for v in rbm.verts)))
         mx = Vector((max(v.co.x for v in rbm.verts), max(v.co.y for v in rbm.verts), max(v.co.z for v in rbm.verts)))
         width = seam_width if seam_width is not None else 0.02 * max(mx - mn)

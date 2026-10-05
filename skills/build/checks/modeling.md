@@ -24,6 +24,13 @@ Read by the blenderflow reviewer for the `modeling` domain. In a DELTA review, r
     - Non-planar quads above about 30° on a deforming mesh: MAJOR.
     - Skinny faces and self-intersecting shells on rigid props are usually fine, and are not issues when the specialist declared them.
   - Render a close-up of every flagged zone.
+- **Face/deformation topology** (plan parts with `deforms`, from the plan's `motion` section). Run `bfm.deform_check(RUN_ID, names, label="s<S>_iter<N>_deform")` and cite its JSON. Severities apply only when it reports `animation_ready: true`; for a still-only brief it is not checked (its `notes` are context, not issues).
+  - Fewer than 2 concentric loops around an opening (mouth, eyelid) the brief animates, or fewer rings than `rings_needed` on a bend or stretch part: MAJOR.
+  - Poles in a mouth or eyelid loop zone (`poles_in_zone`), or in the core of a bend: MAJOR.
+  - A voxel-remeshed or decimated deforming part (hundreds of poles, alignment near 0.5, no loops): MAJOR.
+  - A move in `motion` without the parts it needs (a blink with no eyelids): MAJOR.
+  - A seam warning (an assembly seam inside a deform zone): MINOR, MAJOR when the zone also fails.
+  - Render a wireframe close-up (`bf.part_view`) of every failing zone.
 - **Silhouette against the plan.** If `<run_dir>/plan.json` exists, load the modeling helper (`MODEL_HELPER` in your prompt) next to bf:
   ```python
   spec = importlib.util.spec_from_file_location("bf_model", r"MODEL_HELPER")
