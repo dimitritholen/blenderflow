@@ -162,11 +162,12 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
 
 **M6b. Part loop.** For each unit in plan order, one at a time (one Blender):
 1. Snapshot `s{S}-modeling-part-<unit>`, then `fp = bfm.part_fingerprint()`. Keep it in `bpy.app.driver_namespace["bf_fp"]` (or return it and pass it again). A rollback clears the namespace: take `fp` again after it.
-2. Spawn a FRESH `blenderflow:modeler` (a fresh agent per unit keeps its context clean and focused) with the 3a prompt contents plus `PHASE: part <unit>`, the unit's object, its parts with `bbox_m`, its neighbours, the reference images and the blueprint sheet, the plan path, and the blockout gate numbers. It refines primary and secondary on that one unit object. Record each agent id and one log line per spawn: unit, tokens, tool uses, duration.
+2. Spawn a FRESH `blenderflow:modeler` (a fresh agent per unit keeps its context clean and focused) with the 3a prompt contents plus `PHASE: part <unit>`, the unit's object, its parts with `bbox_m`, its neighbours, the reference images and the blueprint sheet, the plan path, and the blockout gate numbers. It refines primary and secondary on that one unit object. For a symmetric unit, the prompt says so: model the +X half with a live Mirror and apply it before reporting. Record each agent id and one log line per spawn: unit, tokens, tool uses, duration.
 3. Part gate, numeric only. No critic per part: it costs too much. All must hold:
    - `bfm.part_scope_check(RUN_ID, fp, <unit>)` is ok (nothing outside the unit changed)
    - `bfm.part_match(RUN_ID, [<unit object>], unit="<unit>")` shows no missing part and no wrong count, and size and offset within the 15% tolerance
    - the unit is manifold (`bf.mesh_report`)
+   - for a unit that `bfm.units` marks `symmetric`: `bfm.symmetry(RUN_ID, [<unit object>])` is ok (95th percentile mirror deviation at most 0.5 mm)
 4. Failing: `SendMessage` the same part agent once with the numbers, `PHASE: part <unit> (fix)`. A scope violation means roll back to the part snapshot first (as in 3d, reload the helper, take `fp` again), then tell the agent why. Still failing: carry the issue into assembly and the review. Do not loop.
 
 The part modelers are not resumed later: fix rounds (3d) go to the original modeler.

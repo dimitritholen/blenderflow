@@ -102,6 +102,7 @@ When your prompt includes research (`research.md`, real photos, redrawn side and
   - `count`: how many separate instances (4 legs, 8 spokes, 2 ears when both are in one part). `bbox_m` then spans all of them. Prefer one part per side for paired parts (`ear.L`, `ear.R`).
   - `floating: true` only for a part that must not touch the rest (a halo, a hovering lamp shade on a hidden rod). Everything else must touch, intersect or sit inside another part.
   - `assembly`: `"join"` (default) or `"rigid"`. Join parts are merged into the body mesh at assembly. Rigid parts stay separate objects.
+  - `symmetric` (optional): set `false` on a part that is deliberately one-sided (a spiral shell, a sword on one hip). A unit whose box is centred on X = 0 and has no such part counts as symmetric (`bfm.units`), and its part gate checks it with `bfm.symmetry`.
   - `unit`: the group the part is refined in after the blockout (default: the part's own name). A unit may not mix join and rigid parts.
 - Choosing `assembly` and `unit`:
   - Organic parts that flow into each other (head, body, limbs, eye stalks) are `join`. Accessories that never bend and sit on the body (a helmet, a weapon, a backpack, buttons) are `rigid`.
@@ -155,6 +156,7 @@ You are a fresh modeler for one unit. Your prompt names the unit, its object (`<
 - Stay inside the unit's planned boxes.
 - Keep the overlap with neighbours. Do not shrink the unit or cap away the faces that sit inside a neighbour: they become the seam.
 - Keep the unit closed and manifold.
+- A symmetric unit (`bfm.units(RUN_ID)` says `symmetric: true`): model the +X half only and keep a live `bfm.mirror(name, "X")` with clipping while you work; apply it before you report, so the unit object is a plain mesh. The gate runs `bfm.symmetry(RUN_ID, [<unit object>])` and fails above 0.5 mm (95th percentile).
 - Keep the vertex groups of the unit's parts on new geometry; re-assign after every extrude.
 - Look with `bf.part_view(RUN_ID, <part>, names=[<unit object>])` and `bfm.step_sheet` on the unit object. Measure with `bfm.part_match(RUN_ID, [<unit object>], unit="<unit>")` (without `unit=` every other unit's parts show as missing). `silhouette_match` numbers are for the whole asset: do not chase them per unit.
 

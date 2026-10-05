@@ -1113,6 +1113,8 @@ def save_plan(run_id, plan):
         elif (not isinstance(bb, list) or len(bb) != 2 or any(len(c) != 3 for c in bb)
               or any(bb[0][k] >= bb[1][k] for k in range(3))):
             errors.append(f"part {p['name']}: bbox_m must be [[min x,y,z],[max x,y,z]] with min < max")
+        if "symmetric" in p and not isinstance(p["symmetric"], bool):
+            errors.append(f"part {p['name']}: symmetric must be true or false")
         c = p.get("count", 1)
         if not isinstance(c, int) or c < 1:
             errors.append(f"part {p['name']}: count must be a whole number of at least 1")
@@ -1999,11 +2001,13 @@ def _plan_units(plan):
             u = p["name"]  # save_plan reports the bad value
         rec = by.get(u)
         if rec is None:
-            rec = by[u] = {"unit": u, "parts": [], "assembly": "rigid", "bbox_m": None}
+            rec = by[u] = {"unit": u, "parts": [], "assembly": "rigid", "bbox_m": None, "symmetric": True}
             out.append(rec)
         rec["parts"].append(p["name"])
         if p.get("assembly", "join") != "rigid":
             rec["assembly"] = "join"
+        if p.get("symmetric") is False:
+            rec["symmetric"] = False
         bb = p.get("bbox_m")
         if bb:
             if rec["bbox_m"] is None:
@@ -2011,6 +2015,53 @@ def _plan_units(plan):
             else:
                 rec["bbox_m"] = [[min(rec["bbox_m"][0][k], bb[0][k]) for k in range(3)],
                                  [max(rec["bbox_m"][1][k], bb[1][k]) for k in range(3)]]
+    for rec in out:  # symmetric about X = 0 unless a part says otherwise or the box is off-centre
+        bb = rec["bbox_m"]
+        if rec["symmetric"] and bb:
+            w = bb[1][0] - bb[0][0]
+            rec["symmetric"] = w > 0 and abs(bb[0][0] + bb[1][0]) <= 0.05 * w
+        elif not bb:
+            rec["symmetric"] = False
+    return out
+
+
+def symmetry(run_id, names, axis="X", tol_mm=0.5, label="symmetry"):
+    """How far each object is from its own mirror image across world axis = 0.
+
+    For every vertex, the distance from its mirrored position to the nearest vertex. Returns
+    per object mean_mm, p95_mm and max_mm, and ok (p95 within tol_mm for every object); saves
+    <review_dir>/<label>.json. A unit modelled as +X with a live Mirror scores 0. Run it on the
+    unit object in a part gate when units() marks the unit symmetric.
+    """
+    from mathutils import kdtree
+    k = "XYZ".index(axis.upper())
+    bf = _bf()
+    rows, ok = [], True
+    for ob in bf._objects(names):
+        if ob.type != 'MESH' or not len(ob.data.vertices):
+            continue
+        mw = ob.matrix_world
+        pts = [mw @ v.co for v in ob.data.vertices]
+        kd = kdtree.KDTree(len(pts))
+        for i, q in enumerate(pts):
+            kd.insert(q, i)
+        kd.balance()
+        d = []
+        for q in pts:
+            m = q.copy()
+            m[k] = -m[k]
+            d.append(kd.find(m)[2])
+        d.sort()
+        row = {"object": ob.name, "verts": len(d), "mean_mm": round(1000 * sum(d) / len(d), 3),
+               "p95_mm": round(1000 * d[int(0.95 * (len(d) - 1))], 3), "max_mm": round(1000 * d[-1], 3)}
+        row["ok"] = row["p95_mm"] <= tol_mm
+        ok = ok and row["ok"]
+        rows.append(row)
+    out = {"ok": ok, "axis": axis.upper(), "tol_mm": tol_mm, "objects": rows}
+    path = os.path.join(bf.run_dir(run_id, "review"), f"{label}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=1)
+    out["json"] = bf._p(path)
     return out
 
 
@@ -2020,7 +2071,10 @@ def units(run_id):
     A unit is what one modeler agent refines on its own after the blockout gate: the parts
     whose ``unit`` names it. Without ``unit`` every part is its own unit; a mirrored pair
     (eye.L / eye.R) or parts that must be shaped together share one.
-    Returns [{"unit", "parts", "assembly", "bbox_m"}]. assembly is "rigid" only when every
+    Returns [{"unit", "parts", "assembly", "bbox_m", "symmetric"}]. symmetric: the unit's box is
+    centred on X = 0 (within 5% of its width) and no part sets ``symmetric: false`` (a spiral
+    shell, a sword on one hip); such a unit is modelled as +X with a live Mirror and gated
+    with symmetry(). assembly is "rigid" only when every
     part of the unit is rigid (save_plan refuses a unit that mixes join and rigid parts);
     bbox_m is the union of the parts' bbox_m, None when no part has one (boolean cut-outs).
     """
