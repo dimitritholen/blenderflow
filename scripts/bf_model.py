@@ -37,10 +37,12 @@ All functions return plain JSON-serialisable data.
 
 import bpy
 import bmesh
+import hashlib
 import importlib.util
 import json
 import math
 import os
+import re
 import time
 from collections import deque
 
@@ -52,6 +54,10 @@ GUIDE_TAG = "bf_guide"
 TECHNIQUES = ("box", "primitive", "revolve", "tube", "skin", "boolean", "geometry_nodes", "curve", "other")
 VIEW_KEYS = {"front": "FRONT", "side": "LEFT", "top": "TOP"}
 ALL = "*"  # part= value for a deliberate whole-mesh operation
+ASSEMBLY = ("join", "rigid")  # how a part comes back into the asset after per-unit refinement
+UNIT_TAG = "bf_unit"  # custom property on a unit object (part_split): its unit
+ASSET_TAG = "bf_asset"  # custom property on a unit object: the asset it belongs to
+REF_COLLECTION = "BF_Blockout_Ref"  # the split blockout, kept out of the scene
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CTX = {"run_id": None, "phase": None}
 
@@ -1068,6 +1074,10 @@ def save_plan(run_id, plan):
                  "bbox_m": [[xmin, ymin, zmin], [xmax, ymax, zmax]],  # where the part sits, world metres
                  "count": 1,          # repeated instances (4 legs, 8 spokes); bbox_m then spans all of them
                  "floating": false,   # true only if it must not touch the rest (a halo)
+                 "unit": "head",      # optional: the unit it is refined in after the blockout
+                                      # (default: its own name; eye.L and eye.R can share "eyes")
+                 "assembly": "join",  # optional: "join" (default) merges into the body mesh in
+                                      # assemble(); "rigid" stays a separate object (hat, shell)
                  "notes": "..."}],
       "identity_traits": {"long ears": ["ear.L", "ear.R"], ...},
       "outlines": {"front": [[x, z], ...], "side": [[y, z], ...], "top": [[x, y], ...] (optional)},
@@ -1106,6 +1116,20 @@ def save_plan(run_id, plan):
         c = p.get("count", 1)
         if not isinstance(c, int) or c < 1:
             errors.append(f"part {p['name']}: count must be a whole number of at least 1")
+        if p.get("assembly", "join") not in ASSEMBLY:
+            errors.append(f"part {p['name']}: assembly must be one of {ASSEMBLY}")
+        u = p.get("unit", p["name"])
+        if not isinstance(u, str) or not u.strip():
+            errors.append(f"part {p['name']}: unit must be a non-empty name")
+        elif p.get("floating") and p.get("assembly", "join") == "join":
+            warnings.append(f"part {p['name']} is floating but assembly join: assemble() puts it in the body "
+                            "mesh as a loose island; mark it rigid to keep it a separate object")
+    for u in _plan_units(plan):
+        mixed = {pp.get("assembly", "join") for pp in plan.get("parts", [])
+                 if "name" in pp and (pp.get("unit") or pp["name"]) == u["unit"]}
+        if len(mixed) > 1:
+            errors.append(f"unit {u['unit']} mixes join and rigid parts ({', '.join(u['parts'])}): "
+                          "a unit is either merged into the body or kept separate")
     for trait, owners in plan.get("identity_traits", {}).items():
         if not owners:
             errors.append(f"identity trait '{trait}' has no part that builds it")
@@ -1696,7 +1720,8 @@ def reference_clear(run_id, view):
 
 
 def remove_guides():
-    """Remove blueprint curves, reference empties and the BF_Guides collection (end of the modeling stage)."""
+    """Remove blueprint curves, reference empties, the BF_Guides collection and the blockout
+    reference that part_split kept in BF_Blockout_Ref (end of the modeling stage)."""
     removed = []
     for ob in list(bpy.data.objects):
         if ob.get(GUIDE_TAG):
@@ -1707,9 +1732,14 @@ def remove_guides():
                 bpy.data.curves.remove(data)
             elif isinstance(data, bpy.types.Image) and data.users == 0:
                 bpy.data.images.remove(data)
+            elif isinstance(data, bpy.types.Mesh) and data.users == 0:
+                bpy.data.meshes.remove(data)  # the blockout reference that part_split kept
     coll = bpy.data.collections.get(GUIDES)
     if coll is not None and not coll.objects:
         bpy.data.collections.remove(coll)
+    ref = bpy.data.collections.get(REF_COLLECTION)
+    if ref is not None and not ref.objects:
+        bpy.data.collections.remove(ref)
     return {"removed": removed}
 
 
@@ -1834,8 +1864,11 @@ def _part_geometry(objs, part):
     return pts, pieces
 
 
-def part_match(run_id, names, label="parts", size_tol=0.15):
+def part_match(run_id, names, label="parts", size_tol=0.15, unit=None):
     """Compare every planned part with the model: present, count, position and size per axis.
+
+    unit: only the parts of this plan unit (see units()). Pass it when ``names`` is one unit
+    object after part_split; otherwise every other unit's parts are reported as missing.
 
     status per part: ok | missing | count | size | offset. size: an axis is more than size_tol
     off the planned size. offset: the centre is more than size_tol x the part's largest planned
@@ -1847,8 +1880,15 @@ def part_match(run_id, names, label="parts", size_tol=0.15):
     objs = bf._objects(names)
     rows, issues = [], 0
     planned = set()
+    only = None
+    if unit is not None:
+        only = next((u["parts"] for u in _plan_units(plan) if u["unit"] == unit), None)
+        if only is None:
+            raise ValueError(f"plan has no unit '{unit}'")
     for p in plan["parts"]:
         planned.add(p["name"])
+        if only is not None and p["name"] not in only:
+            continue
         bb = p.get("bbox_m")
         if not bb:
             continue
@@ -1927,9 +1967,12 @@ def proportions(run_id, names, parts=None, label="proportions"):
     return {"parts": rows, "text": text, "subject_height_m": {"planned": want_h, "model": round(have_h, 4)}}
 
 
-def geometry_checks(run_id, names, label="geo"):
-    """part_match plus connectivity in one call, compact: what a gate or review needs."""
-    pm = part_match(run_id, names, label=f"{label}_parts")
+def geometry_checks(run_id, names, label="geo", unit=None):
+    """part_match plus connectivity in one call, compact: what a gate or review needs.
+
+    unit: check only that plan unit's parts (one unit object after part_split).
+    """
+    pm = part_match(run_id, names, label=f"{label}_parts", unit=unit)
     plan = _load_plan(run_id)
     conn = _bf().connectivity_report(names, allow_floating=[p["name"] for p in plan["parts"] if p.get("floating")])
     bad_parts = [{k: r[k] for k in r if k in ("part", "status", "size_ratio_xyz", "center_offset_m",
@@ -1938,6 +1981,598 @@ def geometry_checks(run_id, names, label="geo"):
     return {"part_issues": bad_parts, "unplanned_parts": pm["unplanned_parts"], "parts_json": pm["json"],
             "floating": [f for f in conn.get("floating", []) if not f["allowed"]],
             "grounded": conn.get("grounded"), "pieces": conn.get("pieces")}
+
+
+# --------------------------------------------------------------------------
+# per-part refinement: split the blockout into units, keep each unit's work
+# isolated, then assemble the units back into one asset
+# --------------------------------------------------------------------------
+
+def _plan_units(plan):
+    """Units in plan order: [{"unit", "parts", "assembly", "bbox_m"}] (see units())."""
+    out, by = [], {}
+    for p in plan.get("parts", []):
+        if "name" not in p:
+            continue
+        u = p.get("unit") or p["name"]
+        if not isinstance(u, str):
+            u = p["name"]  # save_plan reports the bad value
+        rec = by.get(u)
+        if rec is None:
+            rec = by[u] = {"unit": u, "parts": [], "assembly": "rigid", "bbox_m": None}
+            out.append(rec)
+        rec["parts"].append(p["name"])
+        if p.get("assembly", "join") != "rigid":
+            rec["assembly"] = "join"
+        bb = p.get("bbox_m")
+        if bb:
+            if rec["bbox_m"] is None:
+                rec["bbox_m"] = [list(bb[0]), list(bb[1])]
+            else:
+                rec["bbox_m"] = [[min(rec["bbox_m"][0][k], bb[0][k]) for k in range(3)],
+                                 [max(rec["bbox_m"][1][k], bb[1][k]) for k in range(3)]]
+    return out
+
+
+def units(run_id):
+    """The plan's refinement units, in plan order.
+
+    A unit is what one modeler agent refines on its own after the blockout gate: the parts
+    whose ``unit`` names it. Without ``unit`` every part is its own unit; a mirrored pair
+    (eye.L / eye.R) or parts that must be shaped together share one.
+    Returns [{"unit", "parts", "assembly", "bbox_m"}]. assembly is "rigid" only when every
+    part of the unit is rigid (save_plan refuses a unit that mixes join and rigid parts);
+    bbox_m is the union of the parts' bbox_m, None when no part has one (boolean cut-outs).
+    """
+    return _plan_units(_load_plan(run_id))
+
+
+def _asset_name(plan, asset=None, fallback=None):
+    """The asset name: given, else the plan subject in TitleCase ("toy robot" -> "ToyRobot")."""
+    if asset:
+        return asset
+    words = [w for w in re.split(r"[^0-9A-Za-z]+", str(plan.get("subject") or "")) if w]
+    return "".join(w[:1].upper() + w[1:] for w in words) or fallback
+
+
+def _named_part(ob, parts):
+    """The planned part an object stands for by its name (as _part_geometry matches), or None."""
+    for part in parts:
+        coll = bpy.data.collections.get(part)
+        if (ob.name == part or ob.name.endswith("_" + part) or ob.name.startswith(part + "_")
+                or (coll is not None and ob.name in coll.all_objects)):
+            return part
+    return None
+
+
+def _world_bm(ob, dg):
+    """Evaluated mesh of ``ob`` (modifiers applied, vertex group weights kept) in world space."""
+    bm = bmesh.new()
+    bm.from_object(ob, dg)
+    bm.transform(ob.matrix_world)
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    return bm
+
+
+def _remove_object(ob):
+    me = ob.data if ob.type == 'MESH' else None
+    bpy.data.objects.remove(ob, do_unlink=True)
+    if me is not None and me.users == 0:
+        bpy.data.meshes.remove(me)
+
+
+def _bbox_overlap(a, b):
+    """Smallest per-axis overlap depth of two [min, max] boxes (negative: the gap between them)."""
+    return min(min(a[1][k], b[1][k]) - max(a[0][k], b[0][k]) for k in range(3))
+
+
+def part_split(run_id, source, asset=None, overlap_rings=1, why=None):
+    """Split the approved blockout into one closed object per unit, for per-unit refinement.
+
+    source: the blockout object name, or a list of names (a body mesh plus separate eyes).
+    Faces go to the unit whose parts' vertex groups (weight >= 0.5) cover most of their
+    vertices; faces in no planned group join the unit of the nearest assigned face. An object
+    without planned groups but named for a part (as part_match matches names) goes whole to
+    that part's unit; a source with neither is left in place with a warning.
+    Each unit becomes ``<asset>_<unit>`` (asset default: the plan subject in TitleCase) in the
+    source's collection, with custom properties bf_unit / bf_asset / bf_assembly. A join unit
+    is grown ``overlap_rings`` face rings into neighbouring join units, so neighbours overlap
+    and the boolean union in assemble() has volume to merge; rigid units are not grown and join
+    units do not grow into rigid ones (a rigid accessory must not carry a sliver of body, nor
+    the body a band of the accessory). Every open border is then capped (filled and poked to a
+    fan), so each unit object is a closed volume. Rings only grow inside one source mesh: a
+    unit from a separate source object (eyes as their own spheres) must already intersect its
+    neighbour, or assemble() keeps it as a loose island.
+    Vertex groups: the unit object keeps only its own parts' groups, on the vertices of its own
+    faces (border vertices included). Overlap-ring and cap vertices belong to no group, so
+    part-scoped operations and part_match on the unit's parts see exactly the unit's parts.
+    The source objects leave the scene: renamed ``BF_Ref_<name>``, tagged as guides (no
+    render) and kept in the collection ``BF_Blockout_Ref``, which is not linked to the scene
+    (link it to look at the blockout again); remove_guides() deletes them.
+    A plan with at most one unit that has geometry is not split: returns ok with skipped: true.
+    Returns per unit: object, parts, assembly, faces, manifold, non_manifold_edges, caps and
+    neighbours ([{unit, overlap_m}]: units whose boxes touch or overlap; overlap_m > 0 means
+    the volumes overlap).
+    """
+    plan = _load_plan(run_id)
+    plan_units = _plan_units(plan)
+    order = {u["unit"]: i for i, u in enumerate(plan_units)}
+    rigid = {u["unit"] for u in plan_units if u["assembly"] == "rigid"}
+    part_unit = {p: u["unit"] for u in plan_units for p in u["parts"]}
+    _object_mode()
+    objs = [_obj(n) for n in ([source] if isinstance(source, str) else source)]
+    asset = _asset_name(plan, asset, objs[0].name)
+    done = sorted(o.name for o in bpy.data.objects if o.get(UNIT_TAG) is not None and o.get(ASSET_TAG) == asset)
+    if done:
+        return {"ok": False, "error": f"asset {asset} is already split", "objects": done,
+                "hint": "assemble() first, or pass another asset="}
+    warnings = []
+    dg = bpy.context.evaluated_depsgraph_get()
+    loaded, pieces, used = [], {u: [] for u in order}, []
+    try:
+        for ob in objs:
+            if ob.modifiers:
+                warnings.append(f"{ob.name}: modifiers {[m.name for m in ob.modifiers]} are baked into the units")
+            gmap = {g.index: part_unit[g.name] for g in ob.vertex_groups if g.name in part_unit}
+            whole = None if gmap else _named_part(ob, list(part_unit))
+            if not gmap and whole is None:
+                warnings.append(f"{ob.name} carries no planned part (no vertex group, no part name): left in place")
+                continue
+            bm = _world_bm(ob, dg)
+            loaded.append(bm)
+            used.append(ob)
+            dl = bm.verts.layers.deform.active
+            owner = {}
+            if whole is not None:
+                owner = {f.index: part_unit[whole] for f in bm.faces}
+            elif dl is not None:
+                for f in bm.faces:
+                    score = {}
+                    for v in f.verts:
+                        us = {gmap[gi] for gi, w in v[dl].items() if gi in gmap and w >= 0.5}
+                        for u in us:
+                            s = score.setdefault(u, [0, 0])
+                            s[0] += 1
+                            s[1] += len(us) == 1
+                    if score:
+                        owner[f.index] = max(score, key=lambda u: (score[u][0], score[u][1], -order[u]))
+            if not owner:
+                warnings.append(f"{ob.name}: no face has a planned part with weight >= 0.5: left in place")
+                used.pop()
+                continue
+            queue = deque(owner)  # unassigned faces join the unit of the face they touch
+            while queue:
+                fi = queue.popleft()
+                for e in bm.faces[fi].edges:
+                    for g in e.link_faces:
+                        if g.index not in owner:
+                            owner[g.index] = owner[fi]
+                            queue.append(g.index)
+            rest = [f for f in bm.faces if f.index not in owner]
+            if rest:  # islands without any planned part: nearest assigned face
+                from mathutils.kdtree import KDTree
+                kd = KDTree(len(owner))
+                for fi in owner:
+                    kd.insert(bm.faces[fi].calc_center_median(), fi)
+                kd.balance()
+                for f in rest:
+                    owner[f.index] = owner[kd.find(f.calc_center_median())[1]]
+                warnings.append(f"{ob.name}: {len(rest)} face(s) in no planned part went to the nearest unit")
+            names = {g.index: g.name for g in ob.vertex_groups}
+            for u in sorted(set(owner.values()), key=order.get):
+                core = {f for f in bm.faces if owner[f.index] == u}
+                grown = set(core)
+                for _ in range(0 if u in rigid else max(0, int(overlap_rings))):
+                    ring = {g for f in grown for v in f.verts for g in v.link_faces
+                            if g not in grown and owner[g.index] not in rigid}
+                    if not ring:
+                        break
+                    grown |= ring
+                pieces[u].append((bm, dl, names, core, grown, whole))
+        with_geo = [u for u in order if pieces[u]]
+        if len(with_geo) <= 1:
+            return {"ok": True, "skipped": True, "asset": asset, "units": with_geo, "warnings": warnings,
+                    "reason": "the plan has at most one unit with geometry: refine the blockout as one object"}
+
+        coll = (objs[0].users_collection[0] if objs[0].users_collection else bpy.context.scene.collection)
+        made = []
+        for u in plan_units:
+            ps = pieces[u["unit"]]
+            if not ps:
+                warnings.append(f"unit {u['unit']} ({', '.join(u['parts'])}) has no geometry in the source")
+                continue
+            groups = list(u["parts"])
+            nbm = bmesh.new()
+            ndl = nbm.verts.layers.deform.verify()
+            for bm, dl, names, core, grown, whole in ps:
+                core_v = {v for f in core for v in f.verts}
+                vmap = {}
+                for f in sorted(grown, key=lambda f: f.index):
+                    for v in f.verts:
+                        if v in vmap:
+                            continue
+                        nv = vmap[v] = nbm.verts.new(v.co)
+                        if v not in core_v:
+                            continue  # overlap ring: no part
+                        if whole is not None:
+                            nv[ndl][groups.index(whole)] = 1.0
+                        elif dl is not None:
+                            for gi, w in v[dl].items():
+                                if names.get(gi) in groups and w > 0:
+                                    nv[ndl][groups.index(names[gi])] = w
+                    try:
+                        nbm.faces.new([vmap[v] for v in f.verts])
+                    except ValueError:
+                        pass  # the same face twice
+            border = [e for e in nbm.edges if e.is_boundary]
+            caps = []
+            if border:
+                caps = bmesh.ops.holes_fill(nbm, edges=border, sides=0)["faces"]
+                if caps:
+                    bmesh.ops.poke(nbm, faces=caps)
+            bmesh.ops.recalc_face_normals(nbm, faces=nbm.faces)
+            me = bpy.data.meshes.new(f"{asset}_{u['unit']}")
+            nbm.to_mesh(me)
+            nbm.free()
+            uob = bpy.data.objects.new(f"{asset}_{u['unit']}", me)
+            coll.objects.link(uob)
+            for g in groups:
+                uob.vertex_groups.new(name=g)
+            uob[UNIT_TAG], uob[ASSET_TAG], uob["bf_assembly"] = u["unit"], asset, u["assembly"]
+            st = _stats(uob)
+            made.append({"unit": u["unit"], "object": uob.name, "parts": u["parts"], "assembly": u["assembly"],
+                         "faces": st["faces"], "manifold": st["non_manifold_edges"] == 0,
+                         "non_manifold_edges": st["non_manifold_edges"], "caps": len(caps)})
+            if st["non_manifold_edges"]:
+                warnings.append(f"{uob.name}: {st['non_manifold_edges']} non-manifold edges after capping")
+    finally:
+        for bm in loaded:
+            bm.free()
+
+    boxes = {}
+    for m in made:
+        mn, mx = _dims(bpy.data.objects[m["object"]])
+        boxes[m["unit"]] = [list(mn), list(mx)]
+    tol = 1e-4
+    for m in made:
+        m["neighbours"] = [{"unit": o["unit"], "overlap_m": _r(_bbox_overlap(boxes[m["unit"]], boxes[o["unit"]]))}
+                           for o in made if o is not m and _bbox_overlap(boxes[m["unit"]], boxes[o["unit"]]) >= -tol]
+
+    ref = bpy.data.collections.get(REF_COLLECTION) or bpy.data.collections.new(REF_COLLECTION)
+    ref.use_fake_user = True
+    refs = []
+    for ob in used:
+        for c in list(ob.users_collection):
+            c.objects.unlink(ob)
+        ref.objects.link(ob)
+        ob.name = f"BF_Ref_{ob.name}"
+        ob[GUIDE_TAG] = True
+        ob.hide_render = True
+        refs.append(ob.name)
+    _write_journal(f"- part_split({asset}, rings={overlap_rings}): "
+                   + ", ".join(f"{m['object']} ({m['assembly']}, {m['faces']} faces)" for m in made)
+                   + (f" | why: {why}" if why else ""))
+    return {"ok": True, "asset": asset, "units": made, "reference": {"collection": REF_COLLECTION, "objects": refs},
+            "warnings": warnings}
+
+
+def part_fingerprint(names=None):
+    """A cheap checksum per object: {object name: hex}. Take one before a unit phase.
+
+    names: these objects only; default every object in the scene except guides and review
+    temporaries (take it with the default when you pass it to part_scope_check, so that
+    added and removed objects show). The checksum covers type, matrix_world, parent,
+    modifiers and, for meshes, vertex and face counts and rounded coordinate sums.
+    """
+    bpy.context.view_layer.update()  # a pending location change is not in matrix_world until the depsgraph runs
+    if names:
+        obs = [bpy.data.objects[n] for n in names if n in bpy.data.objects]
+    else:
+        obs = [o for o in bpy.context.scene.objects if not o.get(GUIDE_TAG) and not o.get("bf_review_temp")]
+    out = {}
+    for ob in obs:
+        row = [ob.type, [round(v, 5) for col in ob.matrix_world for v in col],
+               ob.parent.name if ob.parent else "", [m.name for m in getattr(ob, "modifiers", [])]]
+        if ob.type == 'MESH':
+            me = ob.data
+            co = np.empty(len(me.vertices) * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3).astype(np.float64)
+            row += [len(me.vertices), len(me.polygons), [round(float(s), 4) for s in co.sum(0)],
+                    round(float(np.abs(co).sum()), 4), [g.name for g in ob.vertex_groups]]
+        out[ob.name] = hashlib.sha1(json.dumps(row).encode()).hexdigest()[:16]
+    return out
+
+
+def part_scope_check(run_id, before, unit):
+    """Did a unit phase touch only its own unit? Compare part_fingerprint() from before with now.
+
+    Allowed: changes to the unit's object (bf_unit == unit), and objects added, changed or
+    removed whose name starts with that object's name (helpers the unit made, such as
+    ``Rabbit_eyes_lid``), unless they are another unit's object. Everything else that changed,
+    appeared or disappeared is a violation. Returns {"ok", "unit", "object", "changed",
+    "added", "removed", "violations": [{"object", "change"}]}.
+    """
+    if unit not in {u["unit"] for u in units(run_id)}:
+        raise ValueError(f"unit '{unit}' is not in the plan: {[u['unit'] for u in units(run_id)]}")
+    own = sorted(o.name for o in bpy.data.objects if o.get(UNIT_TAG) == unit)
+    if not own:
+        return {"ok": False, "unit": unit, "error": f"no object has bf_unit = '{unit}': run part_split first"}
+    other_units = {o.name for o in bpy.data.objects if o.get(UNIT_TAG) is not None and o.get(UNIT_TAG) != unit}
+    now = part_fingerprint()
+
+    def allowed(n):
+        return n in own or (n.startswith(tuple(own)) and n not in other_units)
+
+    changed = sorted(n for n in before if n in now and before[n] != now[n])
+    added = sorted(n for n in now if n not in before)
+    removed = sorted(n for n in before if n not in now)
+    violations = ([{"object": n, "change": "changed"} for n in changed if not allowed(n)]
+                  + [{"object": n, "change": "added"} for n in added if not allowed(n)]
+                  + [{"object": n, "change": "removed"} for n in removed if not allowed(n) or n in own])
+    out = {"ok": not violations, "unit": unit, "object": own[0], "changed": changed, "added": added,
+           "removed": removed, "violations": violations}
+    _write_journal(f"- part_scope_check({unit}): {'ok' if out['ok'] else 'OUT OF SCOPE ' + str(violations)}")
+    return out
+
+
+def _weights(v, dl, names):
+    if dl is None:
+        return {}
+    return {names[gi]: w for gi, w in v[dl].items() if gi in names and w > 0}
+
+
+def assemble(run_id, asset=None, game=False, seam_smooth=0.5, seam_width=None, why=None):
+    """Put the refined units back together into the finished asset.
+
+    Join units are merged into one object ``<asset>`` with an EXACT boolean union (the unit
+    objects' evaluated meshes, so live modifiers count). The seam band, every vertex within
+    ``seam_width`` metres (default 2% of the asset's largest dimension) of a vertex where
+    faces of different units meet, is then relaxed with factor ``seam_smooth`` (0 = off),
+    fading out towards the band's edge, like an artist's smooth brush over the join.
+    Vertex groups: Blender's EXACT boolean drops the operands' groups, so every part group is
+    rebuilt. Each face carries the index of the unit face it came from through the union; a
+    vertex takes the weights of the nearest original vertex among the source faces around it
+    (vertices on a seam get the parts of both sides, like the joint vertices of assign_part);
+    a vertex whose source faces carry no part (an overlap ring or cap that ended up outside)
+    takes the nearest part vertex of any unit.
+    Rigid units stay separate objects, parented to ``<asset>`` (transform kept), with custom
+    properties bf_rigid = True and bf_part (the part; comma-separated when the unit has
+    several). game=True instead joins the rigid units into ``<asset>`` as separate islands
+    (no union), keeping their groups, and lists their parts in ``bf_rigid_parts``.
+    The work is done on temporary copies: when the union fails, comes out non-manifold or
+    loses a part that had vertices, nothing in the scene changes and ok is false with the
+    units involved. On success the consumed unit objects are deleted.
+    Returns objects, part_presence ({part: vertex count with weight >= 0.5}), manifold,
+    non_manifold_edges, floating (unexpected floating pieces, connectivity_report),
+    seam_verts, seam_band_verts and warnings.
+    """
+    plan = _load_plan(run_id)
+    plan_units = _plan_units(plan)
+    _object_mode()
+    cands = [o for o in bpy.data.objects if o.get(UNIT_TAG) is not None and o.type == 'MESH']
+    if asset is None:
+        assets = sorted({o.get(ASSET_TAG) for o in cands})
+        asset = assets[0] if len(assets) == 1 else _asset_name(plan)
+    by_unit, warnings = {}, []
+    for o in sorted(cands, key=lambda o: o.name):
+        if o.get(ASSET_TAG) != asset:
+            continue
+        if o[UNIT_TAG] in by_unit:
+            warnings.append(f"unit {o[UNIT_TAG]} has more than one object; using {by_unit[o[UNIT_TAG]].name}")
+            continue
+        by_unit[o[UNIT_TAG]] = o
+    join_u = [u for u in plan_units if u["assembly"] == "join" and u["unit"] in by_unit]
+    rigid_u = [u for u in plan_units if u["assembly"] == "rigid" and u["unit"] in by_unit]
+    for u in plan_units:
+        if u["unit"] not in by_unit:
+            warnings.append(f"unit {u['unit']} has no object for asset {asset}: not assembled")
+    if not join_u:
+        return {"ok": False, "error": f"no join unit objects for asset {asset}: run part_split first",
+                "warnings": warnings}
+    dg = bpy.context.evaluated_depsgraph_get()
+    temps, src, group_names = [], [], []
+    rbm = None
+
+    def gidx(name):
+        if name not in group_names:
+            group_names.append(name)
+        return group_names.index(name)
+
+    try:
+        for ui, u in enumerate(join_u):
+            ob = by_unit[u["unit"]]
+            bm = _world_bm(ob, dg)
+            dl = bm.verts.layers.deform.active
+            names = {g.index: g.name for g in ob.vertex_groups}
+            ul = bm.faces.layers.int.new("bf_unit")
+            sl = bm.faces.layers.int.new("bf_src")
+            for f in bm.faces:
+                f[ul], f[sl] = ui, len(src)
+                src.append([(v.co.copy(), _weights(v, dl, names)) for v in f.verts])
+            for v in bm.verts:
+                for name in _weights(v, dl, names):
+                    gidx(name)
+            me = bpy.data.meshes.new(f"bf_assemble_{u['unit']}")
+            bm.to_mesh(me)
+            bm.free()
+            t = bpy.data.objects.new(me.name, me)
+            t["bf_review_temp"] = True
+            bpy.context.scene.collection.objects.link(t)
+            temps.append(t)
+        base = temps[0]
+        for t in temps[1:]:
+            m = base.modifiers.new(f"union_{t.name}", 'BOOLEAN')
+            m.operation, m.solver, m.object = 'UNION', 'EXACT', t
+        for t in temps[1:]:
+            t.hide_set(True)
+        dg = bpy.context.evaluated_depsgraph_get()
+        rbm = bmesh.new()
+        rbm.from_object(base, dg)
+        sl = rbm.faces.layers.int.get("bf_src")
+        ul = rbm.faces.layers.int.get("bf_unit")
+        unit_names = [u["unit"] for u in join_u]
+        if not rbm.faces or sl is None or ul is None:
+            return {"ok": False, "error": "boolean union produced no usable geometry; the scene is unchanged",
+                    "units": unit_names, "warnings": warnings}
+        nm = sum(1 for e in rbm.edges if len(e.link_faces) != 2)
+        if nm:
+            return {"ok": False, "error": f"boolean union is not manifold ({nm} edges); the scene is unchanged",
+                    "units": unit_names, "non_manifold_edges": nm, "warnings": warnings,
+                    "hint": "look for units that only touch (no overlap) or self-intersect; fix them and retry"}
+
+        # rebuild the part groups from the source faces
+        from mathutils.kdtree import KDTree
+        grouped = [(co, w) for face in src for co, w in face if w]
+        kd = KDTree(max(len(grouped), 1))
+        for i, (co, _) in enumerate(grouped):
+            kd.insert(co, i)
+        kd.balance()
+        rdl = rbm.verts.layers.deform.verify()
+        rbm.verts.ensure_lookup_table()
+        for v in rbm.verts:
+            v[rdl].clear()
+            cands_v = [c for f in v.link_faces for c in src[f[sl]]]
+            w = {}
+            if cands_v:
+                d0 = min((c[0] - v.co).length for c in cands_v)
+                for co, ws in cands_v:
+                    if (co - v.co).length <= d0 + 1e-6:
+                        for k, x in ws.items():
+                            w[k] = max(w.get(k, 0.0), x)
+            if not w and grouped:
+                w = grouped[kd.find(v.co)[1]][1]
+            for k, x in w.items():
+                v[rdl][gidx(k)] = x
+
+        # seam band: where faces of different units meet, smoothed with a fading weight
+        seam = [v for v in rbm.verts if len({f[ul] for f in v.link_faces}) > 1]
+        mn = Vector((min(v.co.x for v in rbm.verts), min(v.co.y for v in rbm.verts), min(v.co.z for v in rbm.verts)))
+        mx = Vector((max(v.co.x for v in rbm.verts), max(v.co.y for v in rbm.verts), max(v.co.z for v in rbm.verts)))
+        width = seam_width if seam_width is not None else 0.02 * max(mx - mn)
+        band = {}
+        if seam and width > 0:
+            skd = KDTree(len(seam))
+            for i, v in enumerate(seam):
+                skd.insert(v.co, i)
+            skd.balance()
+            for v in rbm.verts:
+                d = skd.find(v.co)[2]
+                if d <= width:
+                    t = 1 - d / width
+                    band[v] = t * t * (3 - 2 * t)
+        if band and seam_smooth > 0:
+            for _ in range(2):
+                new = {}
+                for v, wt in band.items():
+                    nb = [e.other_vert(v).co for e in v.link_edges]
+                    if nb:
+                        new[v] = v.co + (sum(nb, Vector()) / len(nb) - v.co) * seam_smooth * wt
+                for v, co in new.items():
+                    v.co = co
+
+        # every part a join unit had must still have vertices
+        lost = []
+        for u in join_u:
+            ob = by_unit[u["unit"]]
+            for p in u["parts"]:
+                if p not in group_names:
+                    continue
+                gi = group_names.index(p)
+                if not any(v[rdl].get(gi, 0.0) >= 0.5 for v in rbm.verts):
+                    lost.append(p)
+        if lost:
+            return {"ok": False, "error": f"parts lost in the union: {lost}; the scene is unchanged",
+                    "units": unit_names, "warnings": warnings,
+                    "hint": "a part that sits completely inside another unit disappears: move it out or mark it rigid"}
+
+        rigid_parts = []
+        if game:  # rigid units become separate islands of the same mesh
+            for u in rigid_u:
+                ob = by_unit[u["unit"]]
+                bm = _world_bm(ob, dg)
+                dl = bm.verts.layers.deform.active
+                names = {g.index: g.name for g in ob.vertex_groups}
+                vmap = {}
+                for v in bm.verts:
+                    nv = vmap[v] = rbm.verts.new(v.co)
+                    for k, x in _weights(v, dl, names).items():
+                        nv[rdl][gidx(k)] = x
+                for f in bm.faces:
+                    try:
+                        rbm.faces.new([vmap[v] for v in f.verts])
+                    except ValueError:
+                        pass
+                bm.free()
+                rigid_parts += u["parts"]
+        for layer in (sl, ul):
+            rbm.faces.layers.int.remove(layer)
+        rbm.normal_update()
+        seam_n, band_n = len(seam), len(band)
+
+        # commit: from here on the scene changes
+        coll = (by_unit[join_u[0]["unit"]].users_collection or [bpy.context.scene.collection])[0]
+        me = bpy.data.meshes.new(asset)
+        rbm.to_mesh(me)
+        aob = bpy.data.objects.new(asset, me)
+        coll.objects.link(aob)
+        if aob.name != asset:
+            warnings.append(f"an object named {asset} already exists: the assembled asset is {aob.name}")
+        for g in group_names:
+            aob.vertex_groups.new(name=g)
+    finally:
+        if rbm is not None:
+            rbm.free()
+        for t in temps:
+            _remove_object(t)
+
+    consumed = [by_unit[u["unit"]] for u in join_u] + ([by_unit[u["unit"]] for u in rigid_u] if game else [])
+    for ob in consumed:
+        _remove_object(ob)
+    rigid_objs = []
+    if game:
+        if rigid_parts:
+            aob["bf_rigid_parts"] = rigid_parts
+    else:
+        bpy.context.view_layer.update()
+        for u in rigid_u:
+            ob = by_unit[u["unit"]]
+            ob.parent = aob
+            ob.matrix_parent_inverse = aob.matrix_world.inverted()
+            ob["bf_rigid"] = True
+            ob["bf_part"] = ",".join(u["parts"])
+            for k in (UNIT_TAG, ASSET_TAG, "bf_assembly"):
+                if k in ob:
+                    del ob[k]
+            rigid_objs.append(ob)
+    bpy.context.view_layer.update()
+
+    presence = {}
+    for p in plan["parts"]:
+        n = 0
+        for ob in [aob] + rigid_objs:
+            vg = ob.vertex_groups.get(p["name"])
+            if vg is not None:
+                n += sum(1 for v in ob.data.vertices for g in v.groups if g.group == vg.index and g.weight >= 0.5)
+        presence[p["name"]] = n
+    st = _stats(aob)
+    names = [aob.name] + [o.name for o in rigid_objs]
+    conn = _bf().connectivity_report(names, allow_floating=[p["name"] for p in plan["parts"] if p.get("floating")])
+    floating = [f for f in conn.get("floating", []) if not f["allowed"]]
+    out = {"ok": True, "asset": aob.name, "objects": names, "game": game,
+           "joined_units": [u["unit"] for u in join_u],
+           "rigid_units": [u["unit"] for u in rigid_u], "part_presence": presence,
+           "manifold": st["non_manifold_edges"] == 0, "non_manifold_edges": st["non_manifold_edges"],
+           "faces": st["faces"], "floating": floating, "pieces": conn.get("pieces"),
+           "seam_verts": seam_n, "seam_band_verts": band_n, "seam_width_m": _r(width), "warnings": warnings}
+    missing = [p for p, n in presence.items() if n == 0]
+    if missing:
+        out["warnings"].append(f"parts without vertices: {missing}")
+    _write_journal(f"- assemble({aob.name}, game={game}): units {out['joined_units']} joined, rigid "
+                   f"{out['rigid_units']}, faces {st['faces']}, non-manifold {st['non_manifold_edges']}, "
+                   f"seam verts {seam_n}" + (f" | why: {why}" if why else ""))
+    return out
 
 
 # --------------------------------------------------------------------------

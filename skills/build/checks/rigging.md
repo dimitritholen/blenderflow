@@ -15,6 +15,7 @@ Read by the blenderflow reviewer for the `rigging` domain. In a DELTA review, ru
   - `pose_test` detaches the armature's action while it runs, so renders show the test pose even on an animated rig, and it reattaches the action afterwards.
   - Never change the IK/FK switch, the action or `action_influence` by hand.
 - **IK/FK.** Read `bf.ik_test(armature)`. A tip-to-target distance above 0.01 m for a reachable target means broken IK. FK must work through the pose_test rotations.
+- **Rigid parts.** In `bf.rig_report()` or by inspection, rigid parts (identified by `bf_rigid` object property or `bf_rigid_parts` mesh property) must carry exactly one bone at 100% weight, or use bone parenting. In pose_test renders, rigid parts must stay attached to their parent bone (no gap opening or separation) and never deform at extreme poses. For game targets, rigid islands in a joined mesh must have no vertex exceeding the influence limit.
 - **Joint topology.** Run `bf.topology_report([mesh], armature=armature)`. It lists, per joint, the edge rings and the poles in the bend zone. Weigh it with the pose renders: a joint that flags here and also creases in a render is a real issue.
 - **Rest pose.** The helper restores it. Confirm with a fingerprint match and a rest render. The fingerprint covers pose, constraint influences, custom properties, the action and drivers.
 

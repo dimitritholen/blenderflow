@@ -1,6 +1,6 @@
 ---
 name: build
-description: Orchestrate a multi-agent Blender build with review and fix loops. Analyses the request, asks about unclear scope, then chains the blenderflow specialists (modeler, then texturer, then rigger, then animator, then lighter). Modeling runs in artist phases (plan with blueprint, optional OpenRouter reference images, blockout gate, forms, detail, cleanup). Each stage is reviewed with saved screenshot/render evidence and fixed up to 3 times before the next stage starts. Use when the user asks blenderflow to model, texture, groom, rig, animate, light or render something in the running Blender, or wants a reviewed multi-agent Blender build.
+description: Orchestrate a multi-agent Blender build with review and fix loops. Analyses the request, asks about unclear scope, then chains the blenderflow specialists (modeler, then texturer, then rigger, then animator, then lighter). Modeling runs in artist phases (plan with blueprint, optional OpenRouter reference images, blockout gate, per-part refinement by fresh modelers, assembly, cleanup). Each stage is reviewed with saved screenshot/render evidence and fixed up to 3 times before the next stage starts. Use when the user asks blenderflow to model, texture, groom, rig, animate, light or render something in the running Blender, or wants a reviewed multi-agent Blender build.
 argument-hint: "<what to build in Blender>"
 ---
 
@@ -108,7 +108,7 @@ For each stage `S` (1-based) with domain `D`:
 
 ### 3M. Modeling stage, in phases
 
-The modeler works like an artist: plan with a blueprint, references, blockout, primary forms, secondary detail, cleanup. You drive it phase by phase. Every phase message to the modeler starts with `PHASE: <name>`. Snapshot before every phase with `bf.snapshot(RUN_ID, "s{S}-modeling-<phase>")`. After every phase, wait for its PHASE REPORT (no polling), check it has every heading, and append the phase result to the log.
+The modeler works like an artist: plan with a blueprint, references, blockout, primary forms, secondary detail, cleanup. Plan and blockout stay whole-subject, so the shared blockout keeps the proportions consistent. After the blockout gate, a plan with more than one unit is split into one object per unit and a FRESH modeler refines each unit (smaller, focused parts model better), then the original modeler assembles them; assembly is gated hard, because floating or badly attached parts are the most common defect. You drive it phase by phase. Every phase message to the modeler starts with `PHASE: <name>`. Snapshot before every phase with `bf.snapshot(RUN_ID, "s{S}-modeling-<phase>")`. After every phase, wait for its PHASE REPORT (no polling), check it has every heading, and append the phase result to the log.
 
 **Scene mode** (kind = scene). Same phases, other tools:
 - M1: `PHASE: plan (scene)`; the plan holds elements, a hero, a camera and a mood.
@@ -117,7 +117,7 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
 - M5: the layout gate replaces the blockout gate: `bfm.scene_checks(RUN_ID, "s{S}_layout_gate{G}")` and `bfm.layout_sheet(RUN_ID, "s{S}_layout_gate{G}")`, then a critic with `GATE: layout` (layout sheet, then the concept image after the blind-read line). It passes when the hero and every element exist, nothing that should stand floats above the terrain, the hero is visible and uncropped at a deliberate share of the frame, and the critic has no BLOCKER or MAJOR.
 - M6/M7 report scene checks in their MATCH line. Pass the concept image to the lighter and to the critic of the lighting stage.
 
-**Light mode.** For a small edit to an existing object (adding a handle, a lid, a few parts), skip references and the blockout gate: run `plan`, then `primary`, `secondary` and `cleanup`.
+**Light mode.** For a small edit to an existing object (adding a handle, a lid, a few parts), skip references and the blockout gate: run `plan`, then `primary`, `secondary` and `cleanup`. No split.
 
 **M1. Plan.** Spawn `blenderflow:modeler` with the 3a prompt contents (brief, HELPER, MODEL_HELPER, RUN_ID, the standard line) plus `PHASE: plan`. Record its agent id. Its report gives the plan path and the blueprint sheet.
 
@@ -156,11 +156,29 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
 5. Roll back to the phase snapshot, as in 3d, when a gate fix round lowers `shape_iou` in a view by more than 0.05 or adds a critic BLOCKER.
 6. Still failing after 2 rounds: ask the user with `AskUserQuestion` whether to continue to the forms anyway (the issues go to the review) or stop here.
 
-**M6. Primary, secondary.** For each: snapshot, `SendMessage` `PHASE: primary`, then `PHASE: secondary`. Check the MATCH and GEOMETRY lines of each report: a new floating piece or missing part sends the phase back once; and if `shape_iou` in a view dropped more than 0.1 below the blockout gate value, send the phase back once with the numbers.
+**M6. Primary, secondary** (single-unit plans, scene mode, light mode; a multi-unit plan runs M6a to M6c instead). For each: snapshot, `SendMessage` `PHASE: primary`, then `PHASE: secondary`. Check the MATCH and GEOMETRY lines of each report: a new floating piece or missing part sends the phase back once; and if `shape_iou` in a view dropped more than 0.1 below the blockout gate value, send the phase back once with the numbers.
 
-**M7. Cleanup.** Snapshot, `SendMessage` `PHASE: cleanup`. Its COMPLETION REPORT is the specialist report for 3b.
+**M6a. Split** (more than one unit in `bfm.units(RUN_ID)`). Snapshot `s{S}-modeling-split`, then `bfm.part_split(RUN_ID, <blockout objects>)`. Log the units: object, parts, assembly, manifold, neighbours. `skipped: true` (one unit): run M6 instead. The blockout stays as the hidden reference collection `BF_Blockout_Ref`.
 
-**Closing the modeling stage.** When the stage closes (PASS, or the user accepts the remaining issues), run `bfm.remove_guides()`. The plan, masks and journal stay on disk, so later silhouette checks still work.
+**M6b. Part loop.** For each unit in plan order, one at a time (one Blender):
+1. Snapshot `s{S}-modeling-part-<unit>`, then `fp = bfm.part_fingerprint()`. Keep it in `bpy.app.driver_namespace["bf_fp"]` (or return it and pass it again). A rollback clears the namespace: take `fp` again after it.
+2. Spawn a FRESH `blenderflow:modeler` (a fresh agent per unit keeps its context clean and focused) with the 3a prompt contents plus `PHASE: part <unit>`, the unit's object, its parts with `bbox_m`, its neighbours, the reference images and the blueprint sheet, the plan path, and the blockout gate numbers. It refines primary and secondary on that one unit object. Record each agent id and one log line per spawn: unit, tokens, tool uses, duration.
+3. Part gate, numeric only. No critic per part: it costs too much. All must hold:
+   - `bfm.part_scope_check(RUN_ID, fp, <unit>)` is ok (nothing outside the unit changed)
+   - `bfm.part_match(RUN_ID, [<unit object>], unit="<unit>")` shows no missing part and no wrong count, and size and offset within the 15% tolerance
+   - the unit is manifold (`bf.mesh_report`)
+4. Failing: `SendMessage` the same part agent once with the numbers, `PHASE: part <unit> (fix)`. A scope violation means roll back to the part snapshot first (as in 3d, reload the helper, take `fp` again), then tell the agent why. Still failing: carry the issue into assembly and the review. Do not loop.
+
+The part modelers are not resumed later: fix rounds (3d) go to the original modeler.
+
+**M6c. Assembly.** Snapshot `s{S}-modeling-assembly`, then `SendMessage` the ORIGINAL modeler (the M1 agent id) `PHASE: assembly`, with the game target when there is one (game target: `game=True`, rigid parts become islands) and the part issues carried over from M6b. Assembly gate:
+1. `bfm.assemble` reported ok (on `ok: false` the scene is unchanged: the modeler fixes the cause and runs it again), `non_manifold_edges` is 0, `bfm.geometry_checks` shows every part present and no floating piece the plan does not allow, and `shape_iou` per view (`bfm.silhouette_match`) is not more than 0.05 below the blockout gate value.
+2. ONE fresh critic with `GATE: assembly`: the silhouette sheet, `bf.part_view` sheets of the seam regions (head and neck, limb roots and the like) and up to 2 identity parts, then the request, style, identity traits, reference images and proportions after the blind-read line, as in M5.
+3. BLOCKER or MAJOR (gate or critic): one fix round to the original modeler (`PHASE: assembly (fix)`, with the numbers and the critique), then go on and carry what is left into the review.
+
+**M7. Cleanup.** Snapshot, `SendMessage` `PHASE: cleanup` (to the original modeler, after M6c in the multi-unit case). Its COMPLETION REPORT is the specialist report for 3b.
+
+**Closing the modeling stage.** When the stage closes (PASS, or the user accepts the remaining issues), run `bfm.remove_guides()`. It also removes the blockout reference (`BF_Blockout_Ref`). The plan, masks and journal stay on disk, so later silhouette checks still work.
 
 ### 3a. Snapshot, then build
 
@@ -276,7 +294,7 @@ Then ask with `AskUserQuestion`:
 After the last stage closes and before the final review:
 1. `bfa.game_report(<meshes>, armature=<rig or None>, budget_tris=<brief>, max_influences=4, max_materials=<brief>, max_bones=<brief>)`.
 2. Each issue has an owner: transforms and triangles → modeler; UVs, materials, procedural nodes → texturer; bones, weights, influences → rigger; actions → animator. Send each owner its issues in one fix round (`SendMessage`, same rules as 3d, snapshot first). Then run the report again. Issues left after that: ask the user whether to export anyway.
-3. `bfa.export_asset(RUN_ID, <meshes>, armature=<rig>, engine=<brief>, fmt=<brief>)`. Compare its `reimport` with the scene: same mesh count, triangles within 5%, bones equal to the deform bone count, every action present, images embedded. A mismatch goes in the final report as an issue.
+3. `bfa.export_asset(RUN_ID, <meshes>, armature=<rig>, engine=<brief>, fmt=<brief>)`. Compare its `reimport` with the scene: same mesh count (rigid parts are separate objects unless the model was assembled with `game=True`, which a game target must use), triangles within 5%, bones equal to the deform bone count, every action present, images embedded. A mismatch goes in the final report as an issue.
 4. The export file path goes into the final report under Result.
 
 ## 4. Final review
@@ -315,7 +333,7 @@ Give, in this order:
 6. **Snapshots**: the snapshot dir, and which snapshot holds the final state.
 7. **Assumptions**: the brief fields marked default or inferred.
 8. **Export** (game targets): the file, engine preset, and the re-import check.
-9. **Cost**: tokens, tool uses and minutes per stage and in total, from the log.
+9. **Cost**: tokens, tool uses and minutes per stage and in total, from the log. Split modeling into plan and blockout, parts (the sum and each unit), assembly, and cleanup, so per-part cost can be compared with a single-modeler run.
 10. **Research** (when it ran): the subject researched, the measurements used with their sources, and the photos with source page, author and licence.
 11. **References**: blueprint only, or which views used generated references, the models used, images used out of the run budget and their cost. Include the blueprint sheet and the accepted reference images among the evidence.
 

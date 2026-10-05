@@ -43,6 +43,14 @@ Read by the blenderflow reviewer for the `modeling` domain. In a DELTA review, r
   - A floating piece that the plan does not allow: MAJOR (BLOCKER when it is a large part such as a leg, wheel or head). Render a close-up of the gap.
   - `grounded: false` for a subject that should stand on the floor: MAJOR.
   - Unplanned parts are not issues by themselves; check that they make sense.
+- **Seams** (a model assembled from units; plan parts with `assembly`).
+  - No visible crease or step where two units meet: render `bf.part_view(RUN_ID, <part>)` close-ups of each seam region (head and neck, limb roots). A crease or step: MAJOR. An open gap: as a floating piece (BLOCKER when it separates a large part such as the head or a leg).
+  - No visible shrink of a small part (ears, eyes, fingers) from the union and smoothing: compare its size with the plan's `bbox_m`. More than 25% under: MAJOR.
+  - Manifold at the seams: `non_manifold_edges` must be 0 on the join object; any seam hole is MAJOR.
+  - Part vertex groups survive assembly: `bf.part_view` works for every planned part. A part that cannot be rendered because its group is missing or empty: MAJOR.
+- **Rigid parts** (plan `assembly: "rigid"`).
+  - Separate objects parented to the asset, each with `bf_rigid`; for a game target, islands of the one mesh with `bf_rigid_parts` (joined with `game=True`). Anything else: MAJOR.
+  - A rigid part touches or sits on the body (check the gap in `connectivity_report`, with a close-up). Floating without the plan allowing it: MAJOR (BLOCKER for a large part).
 - **Transforms.** Unapplied scale or rotation, and negative scale.
 - **Origin.** `origin_offset_from_bottom_center`; a floor prop should sit at 0,0,0 offset with the bottom at Z = 0.
 - **Real-world scale.** `dimensions_m` against the brief, or against real objects of that type. A dining chair seat is about 0.42 to 0.48 m high, and the whole chair is about 0.8 to 1.0 m tall.

@@ -33,13 +33,27 @@ The orchestrator hears that an agent finished through the Agent result or its co
 
 ### The modeling stage
 
-Modeling does not happen in one go. The modeler works in phases, and the orchestrator snapshots before each one:
+Modeling runs one of two flows. A plan with more than one unit uses the hybrid per-part flow. Single-unit plans, scenes and light mode use the classical whole-subject flow.
+
+**Classical flow (plan with one unit, scenes, light mode):**
 
 1. **Plan.** The modeler writes `plan.json`: real dimensions, the parts with a technique, a target box and a count each (box, revolve, tube, skin, boolean, geometry nodes), which part carries which identity trait, and front and side outlines in metres. `save_plan` validates it and draws a blueprint sheet.
 2. **References** (optional, OpenRouter). The orchestrator generates a front view, then a side view with the front as reference image, imports both at the plan's scale as image guides behind the model, and checks that their proportions agree with the plan and with each other. A view that fails falls back to the blueprint.
 3. **Blueprint gate.** The critic judges the blueprint silhouettes (and the references) before any geometry exists: would a stranger name the subject from these outlines?
 4. **Blockout.** Rough volumes at real size. Then a gate: `silhouette_match` (shape IoU at least 0.75, metric IoU at least 0.65 for front and side), `geometry_checks` (no missing parts, right counts, nothing floating) and a critic pass on the silhouettes. Up to 2 fix rounds.
 5. **Primary forms, secondary detail, cleanup.** Each phase keeps the silhouette numbers up and ends with a step sheet. Cleanup ends with the completion report, and the normal review loop takes over.
+
+**Hybrid per-part flow (multi-unit subjects):**
+
+1. **Plan** (whole subject). Identical to above: `plan.json` with dimensions, parts, techniques, identity traits, and outlines. Each part now includes a `unit` field (e.g. a mirrored pair, or independent limbs) and an `assembly` mode (`join` for boolean union, `rigid` for separate parented objects). Proportions are locked here.
+2. **References and blueprint gate** (whole subject). Same as above.
+3. **Blockout** (whole subject). Same proportions lock as the classical flow: `silhouette_match`, `geometry_checks`, and critic gate. Up to 2 fix rounds.
+4. **Part split.** After the blockout gate is locked, `bfm.part_split` cuts the subject into one closed object per unit. Neighbouring units overlap by one ring, so assembly has material to join; the blockout stays as a hidden reference.
+5. **Per-unit refinement.** A fresh modeler agent refines each unit in its own focused context, working through primary forms and secondary detail. Each unit gets a numeric gate: `part_match` (part box and count) plus `part_scope_check` (proof the modeler touched no other object). No per-part critic; the critic judges the assembly only, to keep cost down.
+6. **Assembly.** `PHASE: assembly` runs `bfm.assemble`: an exact boolean union of `join` units with seams smoothed and part vertex groups preserved. `rigid` parts stay as separate parented objects tagged `bf_rigid`, each weighted 100% to one bone in the rig. For game targets, rigid parts become islands listed in `bf_rigid_parts`.
+7. **Cleanup and final critic.** One critic gate follows assembly, then cleanup. The normal review loop then takes over.
+
+**Why.** A modeler working on one small, focused part in a short context is expected to do better than one modelling the whole subject in one go; the shared blockout keeps the parts' proportions consistent. The idea follows the per-part workflow in "Creating 3D Character with AI in 1 Min vs 1 H vs 10 H" (Stefan 3D AI, https://www.youtube.com/watch?v=VeOU0FnTjjc).
 
 **Your own references.** Attach or point to front and side images (or one character sheet with both): `reference_split` cuts a sheet into views, and they are imported at the real height you give. Your images are never regenerated.
 
