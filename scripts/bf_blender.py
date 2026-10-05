@@ -297,7 +297,10 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
     engine: None keeps the scene engine; "BLENDER_WORKBENCH" gives fast solid
     shading for geometry checks. Ortho views default to orthographic cameras.
     center / radius: frame a point instead of the objects' bounds (close-ups).
-    silhouette: flat black shape on white (Workbench), for reading the outline.
+    silhouette: flat black shape on white (Workbench), for reading the outline. With names,
+    only those objects and their children render: anything else in flat black would merge
+    into the shape, and an enclosing object (the default 2 m cube around a 0.2 m model)
+    would fill the frame.
     hide_collections: collections hidden from this render (e.g. a "Set").
     clip_to: metres in front of the centre that stay visible; anything nearer the camera is
     clipped away (a close-up of ear.L from the side without ear.R in front of it).
@@ -338,6 +341,7 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
         "view": (scene.view_settings.view_transform, scene.view_settings.look, scene.view_settings.exposure),
         "colls": {n: bpy.data.collections[n].hide_render for n in hide_collections if n in bpy.data.collections},
         "lights": [],
+        "hidden": [],
     }
     temps = []
     try:
@@ -379,6 +383,18 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
         if r.engine == 'BLENDER_WORKBENCH':
             scene.display.shading.light = 'STUDIO'
             scene.display.shading.color_type = 'MATERIAL'
+        if silhouette and names:
+            keep = {o.name for o in objs}
+            for o in scene.objects:  # children ride along with their parent (eyes, a hat)
+                p = o.parent
+                while p is not None and o.name not in keep:
+                    if p.name in keep:
+                        keep.add(o.name)
+                    p = p.parent
+            for o in scene.objects:
+                if o.name not in keep and not o.hide_render and o.type not in ('CAMERA', 'LIGHT'):
+                    o.hide_render = True
+                    saved["hidden"].append(o)
         if silhouette:
             sh = scene.display.shading
             sh.light, sh.color_type, sh.single_color = 'FLAT', 'SINGLE', (0.0, 0.0, 0.0)
@@ -449,7 +465,7 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
             bpy.data.worlds.remove(tmp_world)
         for n, h in saved["colls"].items():
             bpy.data.collections[n].hide_render = h
-        for ob in saved["lights"]:
+        for ob in saved["lights"] + saved["hidden"]:
             ob.hide_render = False
         if scene.frame_current != saved["frame"]:
             scene.frame_set(saved["frame"])
