@@ -661,6 +661,86 @@ def silhouette_sheet(run_id, label, names, res=384):
             "layout": "front | side | 3/4", "caption": caption(panels)}
 
 
+GALLERY_SECTIONS = (("reference", "References and blueprint"), ("review", "Reviews and gates"),
+                    ("steps", "Modeler step sheets"), ("research", "Research photos"))
+
+
+def gallery(run_id, open_browser=True, refresh_s=5, per_section=80):
+    """Write <run_dir>/gallery.html: every image of the run, newest first, grouped by folder.
+
+    Sections: references (with the prompt each generated image was made from, from its
+    *.prompt.txt), review and gate renders, the modeler's step sheets, research photos, plus
+    the tail of log.md. The page reloads itself every refresh_s seconds, so call this after
+    each gate or phase and a browser left open keeps up. With open_browser, the first call
+    that finds an image opens the page in the default browser, once per run (a marker file
+    remembers it). Returns {"path", "images", "opened"}.
+    """
+    import html
+    root = run_dir(run_id)
+    out = os.path.join(root, "gallery.html")
+    esc = html.escape
+    parts, total = [], 0
+    for sub, title in GALLERY_SECTIONS:
+        d = os.path.join(root, sub)
+        if not os.path.isdir(d):
+            continue
+        imgs = [f for f in os.listdir(d) if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+        imgs.sort(key=lambda f: os.path.getmtime(os.path.join(d, f)), reverse=True)
+        if not imgs:
+            continue
+        total += len(imgs)
+        cards = []
+        for f in imgs[:per_section]:
+            fp = os.path.join(d, f)
+            stamp = time.strftime("%H:%M:%S", time.localtime(os.path.getmtime(fp)))
+            prompt = os.path.splitext(fp)[0] + ".prompt.txt"
+            extra = ""
+            if os.path.exists(prompt):
+                with open(prompt, encoding="utf-8", errors="replace") as fh:
+                    extra = f"<details><summary>prompt</summary><pre>{esc(fh.read())}</pre></details>"
+            rel = f"{sub}/{f}"
+            cards.append(f'<figure><a href="{esc(rel)}" target="_blank"><img loading="lazy" src="{esc(rel)}"></a>'
+                         f"<figcaption><b>{esc(f)}</b> <span>{stamp}</span>{extra}</figcaption></figure>")
+        more = f"<p class=more>{len(imgs) - per_section} older not shown</p>" if len(imgs) > per_section else ""
+        parts.append(f"<section><h2>{esc(title)} <small>{len(imgs)}</small></h2><div class=grid>"
+                     + "".join(cards) + f"</div>{more}</section>")
+    log = os.path.join(root, "log.md")
+    if os.path.exists(log):
+        with open(log, encoding="utf-8", errors="replace") as fh:
+            tail = fh.read().splitlines()[-40:]
+        parts.append("<section><h2>Log <small>last 40 lines</small></h2><pre class=log>"
+                     + esc(chr(10).join(tail)) + "</pre></section>")
+    page = f"""<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<meta http-equiv=refresh content="{int(refresh_s)}"><title>{esc(run_id)} gallery</title><style>
+:root{{--bg:#f6f5f2;--fg:#1d1d1b;--mut:#6b6a66;--card:#fff;--line:#e2e0da}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#161615;--fg:#ecebe7;--mut:#9d9b95;--card:#22221f;--line:#34332f}}}}
+body{{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif}}
+h1{{font-size:18px;margin:0 0 4px}} h2{{font-size:15px;margin:24px 0 8px}} small,span,.more{{color:var(--mut);font-weight:normal}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}}
+figure{{margin:0;background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden}}
+img{{display:block;width:100%;aspect-ratio:1;object-fit:contain;background:#fff}}
+figcaption{{padding:6px 8px;font-size:12px;word-break:break-all}} pre{{white-space:pre-wrap;font-size:11px;margin:4px 0 0}}
+.log{{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px}}
+</style></head><body><h1>blenderflow — {esc(run_id)}</h1>
+<small>{total} images · updated {time.strftime("%H:%M:%S")} · reloads every {int(refresh_s)} s</small>
+{"".join(parts) or "<p>No images yet.</p>"}</body></html>"""
+    tmp = out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(page)
+    os.replace(tmp, out)  # a reload never sees a half-written page
+    opened = False
+    marker = os.path.join(root, ".gallery_opened")
+    if open_browser and total and not os.path.exists(marker):
+        open(marker, "w").close()
+        try:
+            import webbrowser
+            opened = webbrowser.open("file:///" + _p(out).lstrip("/"))
+        except Exception:
+            opened = False
+    return {"path": _p(out), "images": total, "opened": opened}
+
+
 # --------------------------------------------------------------------------
 # locomotion: gait tables, footfall charts, frame sequences
 # --------------------------------------------------------------------------

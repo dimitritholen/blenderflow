@@ -338,3 +338,5 @@ Give, in this order:
 11. **References**: blueprint only, or which views used generated references, the models used, images used out of the run budget and their cost. Include the blueprint sheet and the accepted reference images among the evidence.
 
 Keep a running log in `<run_dir>/log.md`: spawns, agent ids, phases, gate numbers, reference generations (model, cost, accepted or not), verdicts, snapshots, rollbacks. Append to it after every gate. If the session dies mid-run, the log shows where it stopped.
+
+After every log append (every reference generation, phase report and gate), run `bf.gallery(RUN_ID)` through `execute_blender_code` when no agent is running. It rewrites `<run_dir>/gallery.html` (references with their prompts, gate and review renders, step sheets, the log tail; the page reloads itself) and opens it in the browser the first time an image exists. Tell the user its path once.
