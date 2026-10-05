@@ -18,12 +18,25 @@ Commands
   logout                      delete the stored key
   models --task T             rank image models for a task (capabilities, then preference list)
   generate --run-dir D --task T --plan P --out PATH [--ref IMG] [--extra TEXT] [--seed N]
+  generate --run-dir D --task redraw_*|detail_closeup --subject S --ref IMG --out PATH
+           [--ref-kind photo|design] [--original-design] [--aspect A] [--detail D] [--extra TEXT]
   usage --run-dir D           images generated in this run and the remaining budget
 
 Tasks: reference_front (text to image), reference_side (needs a reference image
-input, so the side view matches the front), redraw_side / redraw_front (turn real
-photos, given with --ref, into clean orthographic views; no plan needed), concept_shot (a perspective concept
-image from the plan camera, for scenes and for the look of a final shot).
+input, so the side view matches the front), redraw_side / redraw_front / redraw_top
+(turn images given with --ref into clean orthographic views; no plan needed),
+detail_closeup (a close-up of one detail, default the face, for the critic and the
+modeler; never imported as a silhouette), concept_shot (a perspective concept image
+from the plan camera, for scenes and for the look of a final shot).
+
+The redraw tasks and detail_closeup take --ref-kind: "photo" (default; real photos
+of a real animal or object, redrawn in a neutral pose) or "design" (the first --ref
+is the user's own image of the subject, from any angle such as a 3/4 render: the
+result keeps that exact design, gesture, proportions, colours and style, and only
+the viewpoint changes). Further --ref images are earlier accepted views of the same
+subject, kept consistent. --original-design (with design references showing a
+copyrighted or trademarked character) asks for an original character instead: the
+reference's style, proportions and gesture, and only the subject's generic traits.
 
 Files
   config dir: Windows %APPDATA%/blenderflow, macOS ~/Library/Application Support/blenderflow,
@@ -88,6 +101,18 @@ DEFAULT_CONFIG = {
             "bytedance-seed/seedream-5-0-pro",
             "black-forest-labs/flux-3-image",
         ],
+        "redraw_top": [
+            "google/gemini-3-pro-image",
+            "openai/gpt-image-2",
+            "bytedance-seed/seedream-5-0-pro",
+            "black-forest-labs/flux-3-image",
+        ],
+        "detail_closeup": [
+            "google/gemini-3-pro-image",
+            "openai/gpt-image-2",
+            "bytedance-seed/seedream-5-0-pro",
+            "black-forest-labs/flux-3-image",
+        ],
         "concept_shot": [
             "google/gemini-3-pro-image",
             "openai/gpt-image-2",
@@ -103,7 +128,11 @@ TASKS = {
     "concept_shot": {"needs_reference_input": False},
     "redraw_side": {"needs_reference_input": True},
     "redraw_front": {"needs_reference_input": True},
+    "redraw_top": {"needs_reference_input": True},
+    "detail_closeup": {"needs_reference_input": True},
 }
+REDRAWS = ("redraw_side", "redraw_front", "redraw_top", "detail_closeup")  # --subject, no plan
+DEFAULT_ASPECT = {"redraw_side": 1.4, "redraw_front": 0.6, "redraw_top": 1.0, "detail_closeup": 1.0}
 
 
 # --------------------------------------------------------------------------
@@ -507,10 +536,13 @@ def pick_aspect(model, subject_aspect, margin=1.15):
     return best
 
 
-def build_redraw_prompt(task, subject, aspect, extra=None):
+def build_redraw_prompt(task, subject, aspect, extra=None, ref_kind="photo", detail=None, original=False):
     common = ("Pure white background, flat even shadowless lighting, no cast shadow, no ground, orthographic "
               "projection with no perspective, the whole body visible with a wide empty margin, one single view, "
               "no text, no labels, no watermark.")
+    if ref_kind == "design" or original or task in ("redraw_top", "detail_closeup"):
+        return _build_design_prompt(task, subject, aspect, extra, "design" if original else ref_kind, detail,
+                                    common, original)
     if task == "redraw_side":
         p = (f"Redraw the {subject} from the reference photo(s) as an exact orthographic SIDE view (true profile), "
              "facing the RIGHT edge of the image. Keep the real anatomy and proportions of the photographed animal "
@@ -522,6 +554,55 @@ def build_redraw_prompt(task, subject, aspect, extra=None):
              "subject: keep its proportions exactly; use the other references for the anatomy.")
     if aspect:
         p += f" Its length or width to height is about {aspect:.2f}."
+    p += " " + common
+    if extra:
+        p += f" {extra}"
+    return p
+
+
+def _build_design_prompt(task, subject, aspect, extra, ref_kind, detail, common, original=False):
+    """Redraw the subject of the first reference in another view. ref_kind "design": the first
+    reference is the user's own image (any angle), whose exact design, gesture and proportions the
+    result keeps; "photo": real photos (only reached for redraw_top and detail_closeup).
+    original: the reference shows a copyrighted or trademarked character, so the result is an
+    original character that keeps only the style, proportions and generic traits."""
+    if original:
+        src = (f"The first reference image is the user's picture of a {subject}. Draw an ORIGINAL character, "
+               "not the one in the picture: keep its art style, its proportions, the gesture and curves of its "
+               f"body and its colour scheme, and only the generic traits of a {subject}. Do not reproduce the "
+               "distinctive markings, logo, costume or any other feature that identifies that specific "
+               "character. Any further reference images are views of this original design already drawn: "
+               "stay consistent with them.")
+    elif ref_kind == "design":
+        src = (f"The first reference image is the user's own picture of this {subject}, seen from any angle. "
+               "Draw the very same subject: the same design, the same proportions and relative size of every "
+               "part, the same gesture and curves of the body, the same colours, materials and style. Change only "
+               "the viewpoint; do not straighten, simplify or genericise it. Any further reference images are "
+               "views of the same subject already drawn: stay consistent with them.")
+    else:
+        src = (f"The reference photos show a real {subject}: keep its real anatomy and proportions exactly. "
+               "Any further reference images are views of the same subject already drawn: stay consistent "
+               "with them.")
+    if task == "detail_closeup":
+        what = detail or "face"
+        p = (f"{src} Draw a close-up of its {what}, seen straight from the front, filling most of the image, "
+             f"with every shape, marking and expression of the {what} exactly as in the first reference. "
+             "Pure white background, flat even shadowless lighting, one single view, no text, no labels, "
+             "no watermark.")
+        if extra:
+            p += f" {extra}"
+        return p
+    view = {"redraw_side": "an exact orthographic SIDE view (true profile), facing the RIGHT edge of the image",
+            "redraw_front": "an exact orthographic FRONT view, looking straight at its front",
+            "redraw_top": "an exact orthographic TOP view, looking straight down from above, its front towards "
+                          "the BOTTOM edge of the image"}[task]
+    p = f"{src} Draw it as {view}."
+    if ref_kind == "design":
+        p += (" Keep the pose of the first reference as it would look from this direction: the curve of the "
+              "body, the tilt of the head and the angle of every part.")
+    if aspect:
+        ratio = "length to width" if task == "redraw_top" else "length or width to height"
+        p += f" Its {ratio} is about {aspect:.2f}."
     p += " " + common
     if extra:
         p += f" {extra}"
@@ -617,7 +698,7 @@ def cmd_generate(args):
     if TASKS[task]["needs_reference_input"] and not args.ref:
         fail(f"{task} needs --ref <front image>")
 
-    redraw = task.startswith("redraw_")
+    redraw = task in REDRAWS
     plan = None
     if redraw:
         if not args.subject:
@@ -627,7 +708,8 @@ def cmd_generate(args):
         if not plan or "dimensions_m" not in plan:
             fail(f"cannot read a plan with dimensions_m from {args.plan}")
     if redraw:
-        prompt = build_redraw_prompt(task, args.subject, args.aspect, args.extra)
+        prompt = build_redraw_prompt(task, args.subject, args.aspect, args.extra, args.ref_kind, args.detail,
+                                     args.original_design)
     else:
         prompt = build_prompt(task, plan, args.extra)
 
@@ -638,7 +720,8 @@ def cmd_generate(args):
     chosen = next(x for x in models if x["id"] == ranked[0]["id"])
 
     if redraw:
-        ar = pick_aspect(chosen, args.aspect or (1.4 if task == "redraw_side" else 0.6))
+        ar = pick_aspect(chosen, args.aspect or DEFAULT_ASPECT[task],
+                         margin=1.0 if task == "detail_closeup" else 1.15)
     elif task == "concept_shot":
         rx, ry = plan.get("camera", {}).get("resolution", [1920, 1080])
         ar = pick_aspect(chosen, rx / ry, margin=1.0)
@@ -727,7 +810,15 @@ def main(argv=None):
     s.add_argument("--task", choices=sorted(TASKS), required=True)
     s.add_argument("--plan", help="the run's plan.json (not used by redraw tasks)")
     s.add_argument("--subject", help="redraw tasks: what the photos show, e.g. 'adult red deer stag'")
-    s.add_argument("--aspect", type=float, help="redraw tasks: length (side) or width (front) over height")
+    s.add_argument("--aspect", type=float,
+                   help="redraw tasks: length (side) or width (front) over height; top: length over width")
+    s.add_argument("--ref-kind", choices=("photo", "design"), default="photo",
+                   help="redraw tasks: photo = real photos (neutral pose); design = the first --ref is the user's "
+                        "own image to match (any angle): keep its design, gesture and proportions")
+    s.add_argument("--detail", help="detail_closeup: the detail to show (default: face)")
+    s.add_argument("--original-design", action="store_true",
+                   help="redraw tasks: the reference shows a copyrighted or trademarked character; draw an "
+                        "original one with only its style, proportions and the subject's generic traits")
     s.add_argument("--out", required=True, help="output path; the extension follows the returned format")
     s.add_argument("--ref", action="append", help="reference image (repeatable)")
     s.add_argument("--extra", help="extra prompt text, e.g. a correction after a failed consistency check")

@@ -1,4 +1,4 @@
-import http.server, json, base64, sys, urllib.parse, os
+import http.server, json, base64, hashlib, sys, urllib.parse, os
 MODELS={"data":[
  {"id":"google/gemini-3-pro-image","created":1781754054,"architecture":{"input_modalities":["image","text"],"output_modalities":["image","text"]},"supported_parameters":{"resolution":{"type":"enum","values":["1K","2K","4K"]},"aspect_ratio":{"type":"enum","values":["1:1","2:3","3:2","3:4","4:3","4:5","5:4","9:16","16:9","21:9"]},"n":{"type":"range","min":1,"max":1},"input_references":{"type":"range","min":0,"max":14}}},
  {"id":"recraft/recraft-v4-styles","created":1787742458,"architecture":{"input_modalities":["text","image"],"output_modalities":["image"]},"supported_parameters":{"input_references":{"type":"range","min":1,"max":10}}},
@@ -26,7 +26,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         n=int(self.headers.get("Content-Length",0)); body=json.loads(self.rfile.read(n) or b"{}")
         p=urllib.parse.urlparse(self.path).path
-        with open(LOG,"a") as fh: fh.write(json.dumps({"path":p,"auth":self.headers.get("Authorization"),"body":{k:(v if k!="input_references" else len(v)) for k,v in body.items()}})+"\n")
+        refs=[hashlib.sha256(base64.b64decode(r["image_url"]["url"].split(",",1)[1])).hexdigest() for r in body.get("input_references") or []]
+        with open(LOG,"a") as fh: fh.write(json.dumps({"path":p,"auth":self.headers.get("Authorization"),"body":{k:(v if k!="input_references" else len(v)) for k,v in body.items()},"ref_sha256":refs})+"\n")
         if p=="/api/v1/auth/keys":
             return self._j(200,{"key":"sk-or-test-KEY","user_id":"u1"}) if body.get("code")=="abc123" else self._j(403,{"error":{"message":"Invalid code"}})
         if p=="/api/v1/images":

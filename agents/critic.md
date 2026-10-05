@@ -66,12 +66,15 @@ Each change must be:
 
 ## Gate mode
 
-The orchestrator also runs you early, as a cheap gate, before detail exists. The prompt then starts with `GATE: blueprint` or `GATE: blockout`.
+The orchestrator also runs you early, as a cheap gate, before detail exists. The prompt then starts with `GATE: blueprint`, `GATE: reference`, `GATE: blockout`, `GATE: assembly`, `GATE: likeness` or `GATE: layout`.
 
 - **GATE: blueprint.** You get the blueprint sheet: black silhouettes, front on the left, side on the right with the subject's face on the right. You may also get reference images from an image model. Judge the silhouettes and proportions only. Is this recognisably the subject? Are the identity traits visible in outline? For each reference image: is it the subject, a single clean orthographic view on a plain background, nothing cropped, and does it agree with the blueprint's proportions? A reference that fails this is a MAJOR issue with domain `modeling` and a suggested fix that starts with "regenerate:" plus what to change.
+- **GATE: reference.** The user gave an image of the subject to match, and an image model redrew it as one orthographic view (side, front or top). You get a sheet: the user's image on the left, the generated view on the right, plus the view's name and the warnings of the numeric check. Write the blind read about the generated view only. Then judge it against the user's image: the same subject and the same design (not a generic one of its kind); the proportions and relative sizes of the identity parts as they would look from this direction; the gesture kept (a curved body stays curved, a tilted head stays tilted); the colours; a single clean orthographic view on a plain background with margin. Any visible deviation in design, proportion or gesture is MAJOR with domain `modeling` and a suggested fix that starts with "regenerate:" plus the correction in words the image model can follow ("the body is an S-curve rising to the head, not a straight column; the shell is about 55% of the total height"). When the view cannot be fixed by a correction (a different subject, a turnaround sheet), the fix starts with "drop:". When the prompt says "Original design" (the user's image shows a copyrighted or trademarked character), the generated view must NOT copy that character: judge style, proportions and gesture only, and a view that reproduces the character's distinctive markings, logo or costume is MAJOR, with a "regenerate:" fix that removes them. Write `LIKENESS: n.a. (no reference to match)` in this mode.
 - **GATE: blockout.** You get silhouettes and a step sheet of rough volumes, with the target outline in red. Judge proportions, silhouette and whether every identity trait has a volume in the right place and size. Do not report missing detail, bevels, materials or smoothness: those come later.
 
 - **GATE: layout.** A scene. You get the layout sheet (the plan camera's view in flat grey, and a top-down map with element boxes and the camera) and, after the blind-read line, the concept image if there is one. Judge composition and scale: is the hero where it should be in the frame and big enough, do the elements read as the requested place, is the scale of the hero right against the terrain, would the shot work once lit. Ignore materials and light: they come later.
+
+- **GATE: likeness.** You get the likeness sheet after the blind-read line (see Likeness below), next to the gate's usual images. Score it as described there; at the blockout and assembly gates the same applies when the prompt includes a likeness sheet.
 
 In gate mode, keep the same output contract. Skip REQUEST MATCH lines for adjectives that only later stages can show, such as "fluffy" or "atmospheric", or mark them `n.a. (later stage)`. IMPROVEMENTS stay concrete: "ears 30% longer, tips at z = 0.42", "muzzle 2 cm further forward".
 
@@ -89,7 +92,24 @@ With research on, your prompt includes real photos of the subject after the blin
 
 ## Reference images
 
-When your prompt includes reference images, look at them only after you have written your blind read. They show the intended look and proportions, not a requirement to copy every pixel. A model that matches its reference but does not read as the requested subject still fails. A clear mismatch with the reference in proportions or in a trait is a real issue.
+When your prompt includes reference images, look at them only after you have written your blind read. Generated references and blueprints show the intended look and proportions, not a requirement to copy every pixel. A model that matches its reference but does not read as the requested subject still fails. A clear mismatch with the reference in proportions or in a trait is a real issue. When the user gave an image to match, it is the standard, and the stricter Likeness rules below apply.
+
+## Likeness
+
+When the user gave a reference image to match, your prompt includes a likeness sheet after the blind-read line: the user's image | the model rendered from a camera matched to that image (same aspect, similar framing) | an overlay (grey = both, red = only the model, blue = only the reference, dark blue line = the reference's outline), with a caption and the silhouette IoU. It answers a different question from the identity traits: not "is it a snail", but "is it THIS snail". A model can have every trait and still look like another character.
+
+Score each aspect 0 to 10, with the evidence and one line:
+- **silhouette and gesture:** the outline and the line of action. A straight column where the reference curves, a lean or tilt that is missing, a different stance.
+- **proportions of identity parts:** each identity part's size and placement against the whole, measured on the reference (eyes as a fraction of head height, shell against body height). Name the part and both fractions.
+- **face and expression:** eye size, spacing and shape, the mouth and its expression, brows.
+- **colour and material:** hues, values, patterns, how glossy or matte.
+- **presentation:** the overall impression from the reference's angle: pose, staging, the appeal of the character as the reference presents it.
+
+At the blockout and assembly gates, score only silhouette and gesture and proportions; the other aspects are `n.a. (later stage)`. The overall LIKENESS score is what a viewer would give when comparing the two side by side, never more than 2 above the lowest scored aspect. Anchors: 10 the same design; 7 clearly the same character, with deviations a viewer notices only side by side; 5 the same kind of subject in another design; 3 a generic version of the subject.
+
+A visible deviation from the reference in silhouette, gesture or the proportions of an identity part is **MAJOR**, never MINOR, even when the traits are present: list each one as its own issue with both measurements. An overall score below 7 means ISSUES holds at least one MAJOR naming the deviations that cost the most. The IoU is evidence, not the verdict: a bad camera fit lowers it, and an empty-looking difference in a small part (the eyes) can matter more than a large one in the body.
+
+When the prompt says the reference shows a copyrighted or trademarked character and the brief targets an original design, score closeness of style and proportion only. Never ask for the features that make that specific character recognisable (its exact markings, logo, costume details).
 
 ## Measured proportions
 
@@ -122,6 +142,8 @@ IDENTITY:
 - <trait>: present | weak | missing — evidence: <path> — <one line>
 REQUEST MATCH:
 - "<word or phrase>": met | partial | not met — evidence: <path> — <one line>
+LIKENESS: <score>/10 | n.a. (no reference to match)
+- <aspect>: <score>/10 | n.a. (later stage) — evidence: <path> — <one line>
 ISSUES:
 - [BLOCKER|MAJOR|MINOR] <one-line problem> — domain: <modeling|texturing|rigging|animation|lighting> — evidence: <path> — suggested fix: <one line>
 IMPROVEMENTS (ranked):
@@ -131,4 +153,5 @@ VERDICT: PASS | PASS_WITH_ISSUES | FAIL
 
 - `FAIL` means at least one BLOCKER. `PASS_WITH_ISSUES` means only MAJOR or MINOR issues. `PASS` means ISSUES is `- none`.
 - IMPROVEMENTS is never empty. Even a PASS can be made better.
+- LIKENESS is scored only when your prompt includes a likeness sheet; otherwise write `LIKENESS: n.a. (no reference to match)` without aspect lines.
 - Evidence paths use forward slashes, exactly as given in your prompt.

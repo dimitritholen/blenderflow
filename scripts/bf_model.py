@@ -1909,6 +1909,102 @@ def reference_consistency(run_id, tolerance=0.15):
             "note": "with the user's own images, adopt suggested_dimensions_m in the plan and re-import"}
 
 
+def _figure_stats(path, threshold=0.15, max_side=400):
+    """Mask, figure count, box and colour statistics of a picture of the subject."""
+    px, step, size = _load_rgba(path, max_side=max_side)
+    raw, method = _image_mask(px, threshold, step)
+    h, w = raw.shape
+    comps = sorted(_components(raw), key=len, reverse=True)
+    if not comps or len(comps[0]) < 0.002 * h * w:
+        return {"found": False, "size_px": list(size)}, None, px
+    big = len(comps[0])
+    figures = sum(1 for c in comps if len(c) >= 0.25 * big)
+    mask = np.zeros(h * w, dtype=bool)
+    for c in comps:
+        if len(c) >= 0.05 * big:
+            mask[c] = True
+    mask = _fill_small_holes(mask.reshape(h, w))
+    x0, x1, y0, y1 = _bbox_mask(mask)
+    crop = mask[y0:y1 + 1]
+    rows = crop.sum(axis=1).astype(np.float64)  # bottom-up: band 0 is the bottom of the subject
+    bands = np.array([b.sum() for b in np.array_split(rows, 10)])
+    rgb = np.clip(px[:, :, :3][mask], 0, 1)
+    hist = np.histogram(np.minimum((rgb * 4).astype(int), 3) @ np.array([16, 4, 1]), bins=64, range=(0, 64))[0]
+    return {"found": True, "size_px": list(size), "figures": int(figures), "method": method,
+            "aspect_w_over_h": _r((x1 - x0 + 1) / (y1 - y0 + 1), 3),
+            "fill": _r(mask.sum() / ((x1 - x0 + 1) * (y1 - y0 + 1)), 3),
+            "touches_border": bool(x0 == 0 or y0 == 0 or x1 == w - 1 or y1 == h - 1),
+            "height_bands_bottom_up": [_r(b, 3) for b in bands / max(bands.sum(), 1)],
+            "mean_rgb": _vec(rgb.mean(axis=0))}, hist / max(hist.sum(), 1), px
+
+
+def reference_vs_user(run_id, view_png, user_png, view="side", threshold=0.15):
+    """Cheap check of a generated view against the user's own image, before reference_import.
+
+    A numeric check cannot judge likeness across viewpoints (a 3/4 image against an
+    orthographic side view), so this only catches what is measurable and leaves the
+    likeness to the critic (GATE: reference) with the side-by-side sheet it saves.
+    issues (ok false; regenerate with a correction): no subject found, the subject touches
+    the border (cropped), or several figures (a turnaround sheet, extra views).
+    warnings (advisory, pass them to the critic): palette_distance (0 = the same colours,
+    1 = none shared; above 0.5 the colours differ), height_profile_distance (how the
+    subject's mass is spread over its height, 0 to 1; above 0.3 the stacking differs, e.g.
+    a shell sitting much lower or higher; view-dependent, so a hint only), and an aspect
+    far outside what a view of the same subject can show.
+    Saves <reference>/<view>_vs_user.png (user | generated, same height) and .json.
+    """
+    rdir = _ref_dir(run_id)
+    user, uh, upx = _figure_stats(user_png, threshold)
+    gen, gh, gpx = _figure_stats(view_png, threshold)
+    issues, warnings = [], []
+    if not gen.get("found"):
+        issues.append("no subject found against the background of the generated view")
+    if not user.get("found"):
+        warnings.append("the user's image has no subject separable from its background: compare by eye only")
+    if gen.get("found"):
+        if gen["touches_border"]:
+            issues.append("the subject touches the image border (cropped): regenerate with more margin")
+        if gen["figures"] > 1:
+            issues.append(f"{gen['figures']} figures in the generated image: it must show one single view")
+    out = {"view": view, "user": user, "generated": gen}
+    if gen.get("found") and user.get("found"):
+        pal = 1.0 - float(np.minimum(uh, gh).sum())
+        prof = 0.5 * float(np.abs(np.array(user["height_bands_bottom_up"]) - np.array(gen["height_bands_bottom_up"])).sum())
+        out["palette_distance"], out["height_profile_distance"] = _r(pal, 3), _r(prof, 3)
+        if pal > 0.5:
+            warnings.append(f"colours differ from the user's image (palette distance {pal:.2f})")
+        if prof > 0.3:
+            warnings.append(f"the mass sits at other heights than in the user's image (profile distance {prof:.2f})")
+        ratio = gen["aspect_w_over_h"] / user["aspect_w_over_h"]
+        if not 1 / 3 <= ratio <= 3:
+            warnings.append(f"aspect {gen['aspect_w_over_h']} against the user's {user['aspect_w_over_h']}: "
+                            "a view of the same subject rarely differs that much")
+    side = []
+    for name, px in (("user", upx), ("generated", gpx)):
+        h, w = px.shape[:2]
+        H = 384
+        W = max(1, int(round(w * H / h)))
+        ys = np.minimum(((np.arange(H) + 0.5) * h / H).astype(int), h - 1)
+        xs = np.minimum(((np.arange(W) + 0.5) * w / W).astype(int), w - 1)
+        p = os.path.join(rdir, f"{view}_vs_user_{name}.png")
+        _save_rgba(p, px[ys][:, xs])
+        side.append(p)
+    sheet = os.path.join(rdir, f"{view}_vs_user.png")
+    _bf().contact_sheet(side, sheet, cols=2)
+    for p in side:
+        os.remove(p)
+    out.update({"ok": not issues, "issues": issues, "warnings": warnings, "sheet": _p(sheet),
+                "sheet_layout": "left: the user's image | right: the generated view",
+                "critic_check": "likeness across viewpoints is not measurable here: the critic compares "
+                                "the sheet (GATE: reference) before reference_import"})
+    path = os.path.join(rdir, f"{view}_vs_user.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=2)
+    out["json"] = _p(path)
+    _write_journal(f"- reference_vs_user({view}) issues {len(issues)}, warnings {len(warnings)}")
+    return out
+
+
 def reference_clear(run_id, view):
     """Forget an imported reference for a view, so the blueprint becomes the target again."""
     rdir = _ref_dir(run_id)
@@ -1923,8 +2019,9 @@ def reference_clear(run_id, view):
 
 
 def remove_guides():
-    """Remove blueprint curves, reference empties, the BF_Guides collection and the blockout
-    reference that part_split kept in BF_Blockout_Ref (end of the modeling stage)."""
+    """Remove blueprint curves, reference empties, guide cameras (BF_PlanCamera, BF_LikenessCam
+    from bf.camera_match), the BF_Guides collection and the blockout reference that part_split
+    kept in BF_Blockout_Ref (end of the modeling stage, and after the final likeness check)."""
     removed = []
     for ob in list(bpy.data.objects):
         if ob.get(GUIDE_TAG):
@@ -1937,6 +2034,8 @@ def remove_guides():
                 bpy.data.images.remove(data)
             elif isinstance(data, bpy.types.Mesh) and data.users == 0:
                 bpy.data.meshes.remove(data)  # the blockout reference that part_split kept
+            elif isinstance(data, bpy.types.Camera) and data.users == 0:
+                bpy.data.cameras.remove(data)
     coll = bpy.data.collections.get(GUIDES)
     if coll is not None and not coll.objects:
         bpy.data.collections.remove(coll)

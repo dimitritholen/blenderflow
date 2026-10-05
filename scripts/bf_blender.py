@@ -222,6 +222,25 @@ def _camera_info(view, center, radius, is_ortho, res, dist, lens=50.0):
     return info
 
 
+def _user_camera_info(cam, center):
+    """_camera_info for an existing camera (same azimuth / elevation convention)."""
+    mw = cam.matrix_world
+    loc = mw.translation
+    d = (loc - Vector(center)).normalized()
+    look = (mw.to_3x3() @ Vector((0, 0, -1))).normalized()
+    info = {"view": cam.name, "projection": "ortho" if cam.data.type == 'ORTHO' else "perspective",
+            "azimuth_deg": round(math.degrees(math.atan2(d.x, -d.y)), 1) + 0.0,
+            "elevation_deg": round(math.degrees(math.asin(max(-1.0, min(1.0, d.z)))), 1) + 0.0,
+            "looking": "towards " + ", ".join(f"{'+' if v > 0 else '-'}{a}" for a, v in zip("XYZ", look) if abs(v) > 0.3),
+            "image_right": _axis_name(mw.to_3x3() @ Vector((1, 0, 0))),
+            "image_up": _axis_name(mw.to_3x3() @ Vector((0, 1, 0))),
+            "center_m": [round(c, 4) for c in center]}
+    if cam.data.type != 'ORTHO':
+        info["lens_mm"] = round(cam.data.lens, 1)
+        info["distance_m"] = round((loc - Vector(center)).length, 4)
+    return info
+
+
 def _axis_name(v):
     i = max(range(3), key=lambda k: abs(v[k]))
     return ("+" if v[i] > 0 else "-") + "XYZ"[i]
@@ -291,7 +310,8 @@ def _review_rig(scene, cam_rot, saved):
 
 def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16,
                 frame=None, ortho=None, add_light_if_dark=True, center=None, radius=None,
-                silhouette=False, hide_collections=(), time_limit=20, cache=True, clip_to=None, light=None):
+                silhouette=False, hide_collections=(), time_limit=20, cache=True, clip_to=None, light=None,
+                camera=None):
     """Render the targets from a temporary camera and save a PNG.
 
     engine: None keeps the scene engine; "BLENDER_WORKBENCH" gives fast solid
@@ -312,13 +332,23 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
     time_limit: seconds per Cycles render (denoising on), so one review render stays short.
     cache: reuse an earlier render when the scene state and every parameter are identical
     (the result says "cached": true). Pass cache=False to force a fresh render.
+    res: square size in pixels, or (width, height).
+    camera: the name of an existing camera to render through instead of a temporary one
+    (BF_LikenessCam from camera_match); its transform and lens are used as they are, so view,
+    ortho, clip_to and the framing are ignored. It is never removed.
     Every touched setting is restored and the temporary camera/light removed.
     """
+    res_x, res_y = (res, res) if isinstance(res, (int, float)) else (int(res[0]), int(res[1]))
+    user_cam = bpy.data.objects.get(camera) if camera else None
+    if camera and (user_cam is None or user_cam.type != 'CAMERA'):
+        raise ValueError(f"camera not found: {camera}")
     key = None
     if cache:
         params = [view.upper(), engine, res, samples, frame, ortho, add_light_if_dark,
                   list(center) if center is not None else None, radius, silhouette, sorted(hide_collections),
                   time_limit, sorted(names) if names else None, clip_to, light]
+        if user_cam is not None:  # _state_hash covers camera data, not where the camera stands
+            params += [camera, [round(x, 5) for row in user_cam.matrix_world for x in row]]
         key = hashlib.sha1((_state_hash() + json.dumps(params, default=str)).encode()).hexdigest()
         hit = _cache_get(path, key)
         if hit:
@@ -353,28 +383,33 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
         radius = radius if radius is not None else br
         for n in saved["colls"]:
             bpy.data.collections[n].hide_render = True
-        rot = VIEWS[view.upper()]
-        look = rot.to_matrix() @ Vector((0, 0, -1))
-        cam_data = bpy.data.cameras.new("bf_review_cam")
-        cam = _mark_temp(bpy.data.objects.new("bf_review_cam", cam_data))
-        scene.collection.objects.link(cam)
-        temps.append(cam)
-        is_ortho = ortho if ortho is not None else not view.upper().startswith("PERSP")
-        if is_ortho:
-            cam_data.type = 'ORTHO'
-            cam_data.ortho_scale = radius * 2.3
-            dist = radius * 4
+        if user_cam is not None:
+            rot = user_cam.matrix_world.to_euler()
+            scene.camera = user_cam
+            cam_info = _user_camera_info(user_cam, center)
         else:
-            cam_data.lens = 50
-            fov = cam_data.angle
-            dist = radius / math.sin(fov / 2) * 1.05
-        cam_data.clip_end = max(1000.0, dist * 4)
-        cam_data.clip_start = min(0.01, radius / 100)
-        if clip_to is not None:
-            cam_data.clip_start = max(cam_data.clip_start, dist - clip_to)
-        cam.matrix_world = Matrix.Translation(center - look * dist) @ rot.to_matrix().to_4x4()
-        scene.camera = cam
-        cam_info = _camera_info(view, center, radius, is_ortho, res, dist, cam_data.lens)
+            rot = VIEWS[view.upper()]
+            look = rot.to_matrix() @ Vector((0, 0, -1))
+            cam_data = bpy.data.cameras.new("bf_review_cam")
+            cam = _mark_temp(bpy.data.objects.new("bf_review_cam", cam_data))
+            scene.collection.objects.link(cam)
+            temps.append(cam)
+            is_ortho = ortho if ortho is not None else not view.upper().startswith("PERSP")
+            if is_ortho:
+                cam_data.type = 'ORTHO'
+                cam_data.ortho_scale = radius * 2.3
+                dist = radius * 4
+            else:
+                cam_data.lens = 50
+                fov = cam_data.angle
+                dist = radius / math.sin(fov / 2) * 1.05
+            cam_data.clip_end = max(1000.0, dist * 4)
+            cam_data.clip_start = min(0.01, radius / 100)
+            if clip_to is not None:
+                cam_data.clip_start = max(cam_data.clip_start, dist - clip_to)
+            cam.matrix_world = Matrix.Translation(center - look * dist) @ rot.to_matrix().to_4x4()
+            scene.camera = cam
+            cam_info = _camera_info(view, center, radius, is_ortho, max(res_x, res_y), dist, cam_data.lens)
 
         if silhouette:
             engine = 'BLENDER_WORKBENCH'
@@ -426,8 +461,8 @@ def render_view(path, names=None, view="PERSP", engine=None, res=512, samples=16
             scene.collection.objects.link(sun)
             temps.append(sun)
 
-        r.resolution_x = res
-        r.resolution_y = res
+        r.resolution_x = res_x
+        r.resolution_y = res_y
         r.resolution_percentage = 100
         r.image_settings.file_format = 'PNG'
         r.film_transparent = False
@@ -659,6 +694,316 @@ def silhouette_sheet(run_id, label, names, res=384):
         panels.append({"label": lab, "camera": rv.get("camera")})
     return {"path": contact_sheet(paths, os.path.join(d, f"{label}_silhouettes.png"), cols=3)["path"],
             "layout": "front | side | 3/4", "caption": caption(panels)}
+
+
+# --------------------------------------------------------------------------
+# likeness: the model seen the way the user's reference image sees the subject
+# --------------------------------------------------------------------------
+
+LIKENESS_CAM = "BF_LikenessCam"
+GUIDE_TAG = "bf_guide"  # bf_model's guide tag: bfm.remove_guides() removes the camera
+
+
+def _bfm():
+    """bf_model, from the namespace or loaded from next to this file (for its image masking)."""
+    bfm = bpy.app.driver_namespace.get("bfm")
+    if bfm is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "bf_model", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bf_model.py"))
+        bfm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bfm)
+        bpy.app.driver_namespace["bfm"] = bfm
+    return bfm
+
+
+def _ref_mask(ref_png, max_side=256, threshold=0.15):
+    """Foreground mask of a reference image (bottom-up rows, like Blender pixels), with the
+    masking reference_import uses. Pieces at least 5% of the largest one are kept (eyes on stalks)."""
+    import numpy as np
+    bfm = _bfm()
+    px, step, size = bfm._load_rgba(ref_png, max_side=max_side)
+    raw, method = bfm._image_mask(px, threshold, step)
+    comps = bfm._components(raw)
+    mask = np.zeros(raw.shape, dtype=bool)
+    if comps:
+        big = max(len(c) for c in comps)
+        for c in comps:
+            if len(c) >= 0.05 * big:
+                mask.ravel()[c] = True
+    return bfm._fill_small_holes(mask), size, method
+
+
+def _resample(a, w, h):
+    """Nearest-neighbour resample of an (h0, w0[, c]) array to (h, w[, c])."""
+    import numpy as np
+    h0, w0 = a.shape[:2]
+    ys = np.minimum(((np.arange(h) + 0.5) * h0 / h).astype(int), h0 - 1)
+    xs = np.minimum(((np.arange(w) + 0.5) * w0 / w).astype(int), w0 - 1)
+    return a[ys][:, xs]
+
+
+def _sil_mask(path):
+    px = _bfm()._load_rgba(path)[0]
+    return px[:, :, :3].mean(axis=2) < 0.5
+
+
+def _likeness_camera():
+    cam = bpy.data.objects.get(LIKENESS_CAM)
+    if cam is None or cam.type != 'CAMERA':
+        cam = bpy.data.objects.new(LIKENESS_CAM, bpy.data.cameras.new(LIKENESS_CAM))
+        bpy.context.scene.collection.objects.link(cam)  # not BF_Guides: that collection never renders
+    cam[GUIDE_TAG] = True
+    cam.data.type = 'PERSP'
+    cam.data.sensor_fit = 'AUTO'
+    return cam
+
+
+def _aim(cam, center, az, el, dist):
+    """Put the camera at azimuth / elevation (degrees; azimuth 0 = on -Y looking at the front,
+    90 = on +X, as in every caption) and distance from center, looking at center."""
+    a, e = math.radians(az), math.radians(el)
+    d = Vector((math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e)))
+    loc = Vector(center) + d * dist
+    cam.matrix_world = Matrix.Translation(loc) @ (Vector(center) - loc).to_track_quat('-Z', 'Y').to_matrix().to_4x4()
+
+
+def _world_points(objs):
+    import numpy as np
+    dg = bpy.context.evaluated_depsgraph_get()
+    out = []
+    for ob in objs:
+        if ob.type != 'MESH':
+            continue
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        try:
+            co = np.empty(len(me.vertices) * 3)
+            me.vertices.foreach_get("co", co)
+            mw = np.array(ev.matrix_world)
+            out.append(co.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3])
+        finally:
+            ev.to_mesh_clear()
+    return np.concatenate(out) if out else np.zeros((0, 3))
+
+
+def _projected_box(cam, pts, w, h):
+    """(u0, u1, v0, v1) of the points in the camera image, as fractions (v up), shift included."""
+    import numpy as np
+    bpy.context.view_layer.update()
+    P = np.array(cam.calc_matrix_camera(bpy.context.evaluated_depsgraph_get(), x=w, y=h))
+    V = np.array(cam.matrix_world.inverted())
+    hc = np.c_[pts, np.ones(len(pts))] @ (P @ V).T
+    ndc = hc[:, :2] / hc[:, 3:4]
+    u, v = (ndc[:, 0] + 1) / 2, (ndc[:, 1] + 1) / 2
+    return float(u.min()), float(u.max()), float(v.min()), float(v.max())
+
+
+def camera_match(run_id, names, ref_png, label="likeness", res=256, search_res=96,
+                 lenses=(24.0, 35.0, 50.0, 85.0), threshold=0.15):
+    """Find the camera that sees the model the way the reference image sees the subject.
+
+    ref_png: the user's own image (a 3/4 render, a drawing, a photo on a plain background).
+    Its foreground is masked with the reference_import masking. The search renders
+    black-on-white Workbench silhouettes at search_res px and compares them with the mask
+    by shape IoU (both scaled to the same height, so framing does not matter yet):
+    azimuth every 30 degrees at elevations 0, 20 and 40, then the two best directions at
+    least 45 degrees apart refined in 10 / 7.5 degree steps and the better one in 5 / 4
+    degree steps. The framing is then solved exactly per lens: distance and lens shift are
+    set so the model's projected box matches the subject's box in the reference (same
+    aspect); the lens with the best pixel IoU wins (50 mm unless another beats it by 0.01).
+    About 60 renders in all; one final render at res px (long side) gives the pixel IoU.
+
+    Creates or updates the camera BF_LikenessCam (in the scene collection, tagged bf_guide,
+    so bfm.remove_guides() removes it; it never ships). The lens is weakly determined by a
+    silhouette: read it as a hint. ambiguous: a different direction (more than 40 degrees
+    away) scored within 0.02, typical for a symmetric subject seen from the side.
+    Returns {"ok", "camera", "azimuth_deg", "elevation_deg", "lens_mm", "distance_m",
+    "shift", "resolution", "shape_iou", "iou", "alternatives", "ambiguous", "renders",
+    "seconds", "ref_mask_png", "model_png", "json"}; evidence in <review>/<label>_camera.json.
+    """
+    import numpy as np
+    t0 = time.time()
+    bfm = _bfm()
+    d = run_dir(run_id, "review")
+    ref, (W0, H0), method = _ref_mask(ref_png, threshold=threshold)
+    bb = bfm._bbox_mask(ref)
+    if bb is None or ref.sum() < 0.002 * ref.size:
+        return {"ok": False, "issues": ["no subject found against the background of the reference"],
+                "ref_png": _p(ref_png)}
+    objs = _objects(names)
+    center, radius, _, _ = _world_bbox(objs)
+    pts = _world_points(objs)
+    cam = _likeness_camera()
+    cam.data.shift_x = cam.data.shift_y = 0.0
+    cam.data.clip_start = min(0.01, radius / 100)
+    cam.data.clip_end = max(1000.0, radius * 40)
+    tmp = os.path.join(d, f"{label}_camsearch.png")
+    scores = {}
+
+    def score(az, el, lens=50.0):
+        az = az % 360.0
+        k = (round(az, 2), round(el, 2), lens)
+        if k not in scores:
+            cam.data.lens = lens
+            _aim(cam, center, az, el, radius / math.sin(cam.data.angle / 2) * 1.1)
+            render_view(tmp, names, silhouette=True, res=search_res, camera=cam.name, cache=False)
+            scores[k] = bfm._shape_iou(_sil_mask(tmp), ref)
+        return scores[k]
+
+    for el in (0.0, 20.0, 40.0):
+        for az in range(0, 360, 30):
+            score(float(az), el)
+    ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+    seeds = [ranked[0][0]]
+    for k, _s in ranked[1:]:
+        if abs((k[0] - seeds[0][0] + 180) % 360 - 180) >= 45:
+            seeds.append(k)
+            break
+
+    def refine(az, el, daz, del_):
+        best = (score(az, el), az, el)
+        for i in (-1, 0, 1):
+            for j in (-1, 0, 1):
+                if i or j:
+                    e = max(-30.0, min(80.0, el + j * del_))
+                    s = score(az + i * daz, e)
+                    if s > best[0]:
+                        best = (s, (az + i * daz) % 360, e)
+        return best
+
+    cands = [refine(k[0], k[1], 10.0, 7.5) for k in seeds]
+    _s, az, el = max(cands)
+    _s, az, el = refine(az, el, 5.0, 4.0)
+    best_s = score(az, el)
+
+    # framing: the reference's aspect, distance and lens shift to match its subject box
+    rh, rw = ref.shape
+    W, H = (res, max(16, int(round(res * H0 / W0)))) if W0 >= H0 else (max(16, int(round(res * W0 / H0))), res)
+    x0, x1, y0, y1 = bb
+    ru0, ru1, rv0, rv1 = x0 / rw, (x1 + 1) / rw, y0 / rh, (y1 + 1) / rh
+
+    def frame(lens):
+        cam.data.lens = lens
+        cam.data.shift_x = cam.data.shift_y = 0.0
+        dist = radius / math.sin(cam.data.angle / 2) * 1.1
+        for _ in range(5):
+            _aim(cam, center, az, el, dist)
+            u0, u1, v0, v1 = _projected_box(cam, pts, W, H)
+            dist *= math.sqrt(max(1e-6, (u1 - u0) / (ru1 - ru0)) * max(1e-6, (v1 - v0) / (rv1 - rv0)))
+            _aim(cam, center, az, el, dist)
+            u0, u1, v0, v1 = _projected_box(cam, pts, W, H)
+            cam.data.shift_x += ((u0 + u1) / 2 - (ru0 + ru1) / 2) * W / max(W, H)
+            cam.data.shift_y += ((v0 + v1) / 2 - (rv0 + rv1) / 2) * H / max(W, H)
+        return dist
+
+    # the lens: each one framed, then compared by pixel IoU at the search size (50 mm unless beaten by 0.01)
+    sw, sh = max(16, W * search_res // max(W, H)), max(16, H * search_res // max(W, H))
+    small = _resample(ref, sw, sh)
+    lens_iou = {}
+    for ln in sorted(set(lenses) | {50.0}):
+        frame(ln)
+        render_view(tmp, names, silhouette=True, res=(sw, sh), camera=cam.name, cache=False)
+        lens_iou[ln] = bfm._iou(_sil_mask(tmp), small)
+    lens = max(lens_iou, key=lambda ln: lens_iou[ln] - (0.0 if ln == 50.0 else 0.01))
+    dist = frame(lens)
+    box = _projected_box(cam, pts, W, H)
+
+    model_png = os.path.join(d, f"{label}_camera_model.png")
+    render_view(model_png, names, silhouette=True, res=(W, H), camera=cam.name, cache=False)
+    model = _sil_mask(model_png)
+    target = _resample(ref, W, H)
+    iou = bfm._iou(model, target)
+    ref_mask_png = os.path.join(d, f"{label}_camera_refmask.png")
+    bfm._save_mask_png(ref_mask_png, [(target, (0.0, 0.0, 0.0))])
+    if os.path.exists(tmp):
+        os.remove(tmp)
+
+    alts, ambiguous = [], False
+    for (a, e, ln), s in sorted(scores.items(), key=lambda kv: -kv[1]):
+        far = abs((a - az + 180) % 360 - 180) > 40
+        if far and not any(abs((a - x["azimuth_deg"] + 180) % 360 - 180) <= 40 for x in alts):
+            alts.append({"azimuth_deg": a, "elevation_deg": e, "shape_iou": round(s, 3)})
+            ambiguous = ambiguous or s >= best_s - 0.02
+        if len(alts) == 3:
+            break
+    cam["bf_ref_png"] = _p(ref_png)
+    cam["bf_resolution"] = [W, H]
+    out = {"ok": True, "camera": cam.name, "azimuth_deg": round(az % 360, 1), "elevation_deg": round(el, 1),
+           "lens_mm": lens, "distance_m": round(dist, 4),
+           "shift": [round(cam.data.shift_x, 4), round(cam.data.shift_y, 4)], "resolution": [W, H],
+           "shape_iou": round(best_s, 3), "iou": round(iou, 3),
+           "box_model": [round(x, 3) for x in box], "box_reference": [round(x, 3) for x in (ru0, ru1, rv0, rv1)],
+           "lens_iou": {str(k): round(v, 3) for k, v in lens_iou.items()},
+           "alternatives": alts, "ambiguous": ambiguous, "renders": len(scores) + len(lens_iou) + 1,
+           "seconds": round(time.time() - t0, 1), "mask_method": method,
+           "ref_png": _p(ref_png), "ref_mask_png": _p(ref_mask_png), "model_png": _p(model_png),
+           "note": "the lens is weakly determined by a silhouette; the IoU is evidence for the critic, not a gate"}
+    path = os.path.join(d, f"{label}_camera.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=2)
+    out["json"] = _p(path)
+    return out
+
+
+def likeness_sheet(run_id, label, names, ref_png, engine=None, res=384, light="review"):
+    """The user's reference next to the model seen from the same camera, and their outlines.
+
+    Panels, left to right, all at the reference's aspect: the reference | the model rendered
+    through BF_LikenessCam (engine None keeps the scene engine; light as in render_view) |
+    the overlay: grey = both, red = only the model, blue = only the reference (the colours of
+    silhouette_match's diffs), with the reference's outline in dark blue. Run camera_match
+    before it at every gate (the model changes between gates); it runs camera_match itself
+    only when BF_LikenessCam is missing or was matched to another image.
+    Hand the sheet to the critic after the blind read: its left panel is the user's image.
+    Returns {"path", "layout", "caption", "iou", "shape_iou", "panels", "camera", "json"}.
+    """
+    import numpy as np
+    bfm = _bfm()
+    d = run_dir(run_id, "review")
+    cam = bpy.data.objects.get(LIKENESS_CAM)
+    match = None
+    if cam is None or cam.get("bf_ref_png") != _p(ref_png):
+        match = camera_match(run_id, names, ref_png, label=label)
+        if not match.get("ok"):
+            return match
+        cam = bpy.data.objects[LIKENESS_CAM]
+    aspect = cam["bf_resolution"][0] / cam["bf_resolution"][1]
+    W, H = (res, max(16, int(round(res / aspect)))) if aspect >= 1 else (max(16, int(round(res * aspect))), res)
+
+    px = bfm._load_rgba(ref_png)[0]
+    a = px[:, :, 3:4]
+    px[:, :, :3] = px[:, :, :3] * a + (1.0 - a)
+    px[:, :, 3] = 1.0
+    ref_panel = os.path.join(d, f"{label}_likeness_ref.png")
+    bfm._save_rgba(ref_panel, _resample(px, W, H))
+    model_panel = os.path.join(d, f"{label}_likeness_model.png")
+    rv = render_view(model_panel, names, engine=engine, res=(W, H), camera=cam.name, light=light)
+    sil = os.path.join(d, f"{label}_likeness_sil.png")
+    render_view(sil, names, silhouette=True, res=(W, H), camera=cam.name)
+    model = _sil_mask(sil)
+    ref = _resample(_ref_mask(ref_png)[0], W, H)
+    outline = ref & ~bfm._erode(ref)
+    overlay = os.path.join(d, f"{label}_likeness_overlay.png")
+    bfm._save_mask_png(overlay, [(model & ref, (0.55, 0.55, 0.55)), (model & ~ref, (0.85, 0.1, 0.1)),
+                                 (ref & ~model, (0.15, 0.35, 0.95)), (outline, (0.05, 0.1, 0.45))])
+    iou, s_iou = bfm._iou(model, ref), bfm._shape_iou(model, ref)
+    sheet = contact_sheet([ref_panel, model_panel, overlay], os.path.join(d, f"{label}_likeness.png"), cols=3)
+    c = rv.get("camera") or {}
+    cap = (f"left: the user's reference; middle: the model through {LIKENESS_CAM} ({c.get('projection')}, "
+           f"az {c.get('azimuth_deg')}°, el {c.get('elevation_deg')}°, lens {c.get('lens_mm')} mm, "
+           f"right={c.get('image_right')}, up={c.get('image_up')}); right: overlay, grey = both, red = only the "
+           f"model, blue = only the reference, dark blue line = the reference's outline; "
+           f"silhouette IoU {iou:.2f} (shape IoU {s_iou:.2f})")
+    out = {"path": sheet["path"], "layout": "reference | model from the reference's camera | overlay",
+           "caption": cap, "iou": round(iou, 3), "shape_iou": round(s_iou, 3),
+           "panels": {"reference": _p(ref_panel), "model": rv["path"], "overlay": _p(overlay)},
+           "camera": c, "camera_match": match}
+    path = os.path.join(d, f"{label}_likeness.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=2)
+    out["json"] = _p(path)
+    return out
 
 
 GALLERY_SECTIONS = (("reference", "References and blueprint"), ("review", "Reviews and gates"),

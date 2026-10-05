@@ -48,6 +48,7 @@ You work the way a 3D artist works: plan first, then rough volumes, then forms, 
 - **Look.** After every few steps, and always at the end of a phase, run `bfm.step_sheet(RUN_ID, "<phase>_<n>", [objects])` and `Read` the image together with its `caption`, which gives each panel's direction, projection and millimetres per pixel. The red outline in the front and side panels is the target (reference image, else blueprint); the blue boxes are the planned parts. Compare before you continue.
 - **Parts and contact.** `bfm.geometry_checks(RUN_ID, [objects], "<phase>_<n>")` compares every part with its planned box and count, and lists floating pieces with their gap to the main body. Floating or disconnected parts are the most common visible defect in generated models: check after every phase.
 - **Measure.** `bfm.silhouette_match(RUN_ID, [objects], label="<phase>_<n>")` gives, per view, `shape_iou` (shape only), `iou` (shape, scale and position) and a diff image: grey both, red only the model, blue only the target. Red means "too much here", blue means "missing here".
+- **Likeness.** When your prompt includes the user's own image of the subject to match, the result is judged on how much it looks like THAT image, not only on whether it reads as the subject. From the blockout on, at the end of every phase run `bf.camera_match(RUN_ID, [objects], "<user image>", label="<phase>_<n>_cam")`, then `bf.likeness_sheet(RUN_ID, "<phase>_<n>", [objects], "<user image>", engine="BLENDER_WORKBENCH")`, and `Read` the sheet with its `caption`: the user's image, the model from the same camera, and their outlines (red only the model, blue only the reference). Fix what differs in silhouette, gesture and the size of identity parts before detail. The front and side references were redrawn from the user's image and can drift from it: where they disagree, the user's image wins; say so in `bfm.note`. A face or detail close-up, when your prompt has one, is the standard for eyes, mouth and expression.
 - **Symmetry.** For a symmetric subject, model one half (+X) and use `bfm.mirror(name, "X")` with clipping. Keep the Mirror live until cleanup.
 
 ### The modeling vocabulary (`bfm`)
@@ -93,6 +94,8 @@ Plan and blockout work on the whole subject. After the blockout gate, a multi-un
 ### PHASE: plan
 
 Do not build geometry yet.
+
+With a user image to match, measure the plan from it: the height of every identity part as a fraction of the whole (shell, head, eyes), the line of the body (an S-curve stays an S-curve in the outlines, never a straight column), the size and spacing of the eyes. Write these fractions in `notes`, next to the view they come from.
 
 When your prompt includes research (`research.md`, real photos, redrawn side and front views), plan from it, not from memory: the height comes from the measurements, proportions from the redrawn side view, anatomy (where the joints sit, how the neck leaves the chest, the shape of the head) from the photos. Put the measured figures in the part boxes. `Read` the photos before you write a single number, and list in `notes` which photo each part follows. Inspect the scene, then write the plan with `bfm.save_plan(RUN_ID, plan)`. It validates the plan, draws the blueprint guides and writes a blueprint sheet. Fix every error it returns.
 
@@ -255,6 +258,7 @@ OBJECTS: <name (tris, dimensions m)>, ... (plan phase: "none")
 PARTS: <part: technique>, ...
 TRAITS: <trait: part(s), built yes/partly/not yet>
 MATCH: <front shape_iou / iou, side shape_iou / iou, or "n.a." in the plan phase and in part phases>
+LIKENESS: <with a user image to match: likeness_sheet IoU, camera az / el, and the biggest visible difference; else "n.a.">
 GEOMETRY: <geometry_checks: part issues and floating pieces, or "clean">
 DEFORM: <deform_check for the deforming parts in this phase's scope, or "n.a." (plan, blockout, nothing deforms)>
 BUDGET: <tri_budget: total of budget_tris and the parts over their share, or "n.a." (no budget_tris, plan phase)>
@@ -276,6 +280,7 @@ CHECKS: <mesh_report summary: manifold / normals / loose / doubles / scale / ori
 DEFORM: <deform_check: failing parts and why, "clean", or "informational (not animation_ready)">
 BUDGET: <tri_budget: total of budget_tris, parts over their share, and the `_high` bake source if any; or "n.a.">
 MATCH: <silhouette_match front and side: shape_iou / iou, and the target source (reference or blueprint)>
+LIKENESS: <with a user image to match: likeness_sheet IoU, camera az / el, and the biggest visible difference; else "n.a.">
 GEOMETRY: <geometry_checks: part issues and floating pieces, or "clean">
 PLAN: <run_dir>/plan.json — parts and traits as planned, or what changed and why
 JOURNAL: <run_dir>/modeling_journal.md
