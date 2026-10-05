@@ -61,7 +61,11 @@ Read by the blenderflow reviewer for the `modeling` domain. In a DELTA review, r
 - **Transforms.** Unapplied scale or rotation, and negative scale.
 - **Origin.** `origin_offset_from_bottom_center`; a floor prop should sit at 0,0,0 offset with the bottom at Z = 0.
 - **Real-world scale.** `dimensions_m` against the brief, or against real objects of that type. A dining chair seat is about 0.42 to 0.48 m high, and the whole chair is about 0.8 to 1.0 m tall.
-- **Budget.** `tris` against the brief's poly budget.
+- **Budget.** When the plan has `budget_tris`, run `bfm.tri_budget(RUN_ID, names, label="s<S>_iter<N>_tris")` and cite its JSON. It counts triangles as an engine does, on the evaluated mesh, per part (vertex groups) against `parts[].tris`, and the total against `budget_tris`. Leave a `<Asset>_high` bake source out of `names`: it is not exported.
+  - Game target: total over `budget_tris`, or a part more than 10% over its `tris`: MAJOR. A voxel-remeshed or decimated budgeted part (even triangle density, no edge flow): MAJOR.
+  - `unassigned` triangles (faces in no planned part): MINOR.
+  - Not a game target: informational (report the counts; a total far above the brief's poly budget is MINOR).
+  - Without `budget_tris`, compare `tris` from `mesh_report` with the brief's poly budget, under the same severities.
 
 ## Scenes (plan kind "scene")
 

@@ -78,15 +78,15 @@ Read the request and decide:
   - **kind**: `object` (one asset, a prop, a character, a creature) or `scene` (an environment: terrain, buildings, vegetation, a landscape). A scene runs 3M in scene mode.
   - **research**: on when the request asks for a realistic result (realistic, photoreal, lifelike, accurate, true to life) and the subject is a real kind of thing: an animal species, a vehicle model, a real building, a real tool or object. Off for stylised, cartoon, low-poly or invented subjects, and off when the user gave their own references. Run it without asking; name the species or model you will research in the brief (for "a deer", pick a common species and say so, e.g. white-tailed deer, unless the request names one).
   - **references**: the user's own images (attached, or paths given), OpenRouter, or none. Your own images always win over generating new ones. For user images of an object, the real height is required (the images do not give it): ask when it is not in the request.
-  - **game target** (when export is needed): engine (`unity`, `unreal`, `godot`, `generic`), format (FBX or glTF), triangle budget, texture size, bone limit, materials per object (default 1). Defaults for a game character: 5k to 15k triangles, 1024 or 2048 px textures, 1 material, at most 4 influences per vertex.
+  - **game target** (when export is needed): engine (`unity`, `unreal`, `godot`, `generic`), format (FBX or glTF), triangle budget, texture size, bone limit, materials per object (default 1). Defaults for a game character: 5k to 15k triangles, 1024 or 2048 px textures, 1 material, at most 4 influences per vertex. The triangle budget becomes the plan's `budget_tris` (engines count triangles: a quad is 2), so modeling is gated against it per part, not only at export. A game target also makes a character or creature `animation_ready: true` (it will be rigged in the engine).
   - **gait** (for locomotion): the gait (`walk_quadruped`, `trot`, `canter`, `gallop_transverse`, `gallop_rotary`, `walk_biped`, `run_biped`), in place or travelling, strides per loop, fps. A deer or horse "run" is a transverse gallop; a dog or cat at speed a rotary gallop.
   - style: low-poly, stylised, realistic
-  - poly budget, as a triangle count
+  - poly budget, as a triangle count (for a game target this is the game target's triangle budget, one number; it goes into the plan as `budget_tris`)
   - real-world size in metres
   - target engine: `BLENDER_EEVEE`, `CYCLES`, or a game export. For a scene with fog or mist and no stated engine, default to EEVEE (volumetrics render far faster); say so in the brief.
   - texturing approach: procedural, or image textures plus resolution
   - rig type, and game or film constraints such as at most 4 influences
-  - **animation_ready**: true for a character or creature, false for a prop. The request overrides it: "still only", "just a render" → false; rig or animation in scope, or "animation-ready" → true for any kind. The modeler writes a motion plan either way; this decides whether `bfm.deform_check` gates or only informs.
+  - **animation_ready**: true for a character or creature, false for a prop; a game target keeps a character or creature true. The request overrides it: "still only", "just a render" → false; rig or animation in scope, or "animation-ready" → true for any kind. The modeler writes a motion plan either way; this decides whether `bfm.deform_check` gates or only informs.
   - animation: length, fps, loop or not, frame range
   - shot (when `lighting`): mood, time of day, camera framing and lens, depth of field, atmosphere, resolution, render budget per image
   - scene: which scene to work in. A new scene keeps existing work untouched; it is created by the first specialist. Every agent prompt names it, because agents must set `bpy.context.window.scene` to it.
@@ -120,7 +120,7 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
 
 **Light mode.** For a small edit to an existing object (adding a handle, a lid, a few parts), skip references and the blockout gate: run `plan`, then `primary`, `secondary` and `cleanup`. No split.
 
-**M1. Plan.** Spawn `blenderflow:modeler` with the 3a prompt contents (brief, HELPER, MODEL_HELPER, RUN_ID, the standard line) plus `PHASE: plan`, `subject_kind` and `animation_ready` from the brief, and the line: "Write the motion plan first; it decides which parts deform and adds parts such as eyelids." Record its agent id. Its report gives the plan path and the blueprint sheet.
+**M1. Plan.** Spawn `blenderflow:modeler` with the 3a prompt contents (brief, HELPER, MODEL_HELPER, RUN_ID, the standard line) plus `PHASE: plan`, `subject_kind` and `animation_ready` from the brief, and the line: "Write the motion plan first; it decides which parts deform and adds parts such as eyelids." With a triangle budget, add: "Set `budget_tris` to <budget> and split it over the parts as `parts[].tris`, most where the silhouette and the deforming joints need it." Record its agent id. Its report gives the plan path and the blueprint sheet.
 
 **M0. Research** (research on; runs before M1, so the plan starts from real evidence instead of a guess).
 1. **Measurements.** Use web search for the subject's real dimensions and proportions: for an animal, shoulder height, body length (nose to tail base), head length, antler or horn span, sex and age differences; for a vehicle or object, the manufacturer's dimensions. Two independent sources where possible. Write `<run_dir>/research/research.md`: each figure with its source URL, the values you will use, and how total height relates to the measured height (for a deer, total height = shoulder height plus neck and head, plus antlers).
@@ -170,6 +170,7 @@ The modeler works like an artist: plan with a blueprint, references, blockout, p
    - the unit is manifold (`bf.mesh_report`)
    - for a unit that `bfm.units` marks `symmetric`: `bfm.symmetry(RUN_ID, [<unit object>])` is ok (95th percentile mirror deviation at most 0.5 mm)
    - for a unit that `bfm.units` marks `deforms`: `bfm.deform_check(RUN_ID, [<unit object>], unit="<unit>")` is ok (loops around openings, rings across bends and along stretches, no poles in the zones). When the plan is not animation_ready it is always ok; log its `notes`.
+   - when the plan has `budget_tris`: `bfm.tri_budget(RUN_ID, [<unit object>], unit="<unit>")` is ok (each part at most 10% over its planned `tris`, the unit at most 10% over its share; counted on the evaluated mesh, so a live Subdivision counts).
 4. Failing: `SendMessage` the same part agent once with the numbers, `PHASE: part <unit> (fix)`. A scope violation means roll back to the part snapshot first (as in 3d, reload the helper, take `fp` again), then tell the agent why. Still failing: carry the issue into assembly and the review. Do not loop.
 
 The part modelers are not resumed later: fix rounds (3d) go to the original modeler.
@@ -177,10 +178,11 @@ The part modelers are not resumed later: fix rounds (3d) go to the original mode
 **M6c. Assembly.** Snapshot `s{S}-modeling-assembly`, then `SendMessage` the ORIGINAL modeler (the M1 agent id) `PHASE: assembly`, with the game target when there is one (game target: `game=True`, rigid parts become islands) and the part issues carried over from M6b. Assembly gate:
 1. `bfm.assemble` reported ok (on `ok: false` the scene is unchanged: the modeler fixes the cause and runs it again), `non_manifold_edges` is 0, `bfm.geometry_checks` shows every part present and no floating piece the plan does not allow, and `shape_iou` per view (`bfm.silhouette_match`) is not more than 0.05 below the blockout gate value.
    When a part deforms: `bfm.deform_check(RUN_ID, [<asset>])` is ok again. The boolean union and seam smoothing rework the seam regions, so a zone that passed in the part gate can fail here; a seam warning means a deforming region sits on a seam (it should not).
+   When the plan has `budget_tris`: `bfm.tri_budget(RUN_ID, [<asset and its rigid objects>], label="s{S}_assembly_tris")` with the total within `budget_tris` (seam smoothing adds triangles). Log the total and the parts over their share.
 2. ONE fresh critic with `GATE: assembly`: the silhouette sheet, `bf.part_view` sheets of the seam regions (head and neck, limb roots and the like) and up to 2 identity parts, then the request, style, identity traits, reference images and proportions after the blind-read line, as in M5.
 3. BLOCKER or MAJOR (gate or critic): one fix round to the original modeler (`PHASE: assembly (fix)`, with the numbers and the critique), then go on and carry what is left into the review.
 
-**M7. Cleanup.** Snapshot, `SendMessage` `PHASE: cleanup` (to the original modeler, after M6c in the multi-unit case). Its COMPLETION REPORT is the specialist report for 3b.
+**M7. Cleanup.** Snapshot, `SendMessage` `PHASE: cleanup` (to the original modeler, after M6c in the multi-unit case). Its COMPLETION REPORT is the specialist report for 3b. With a `budget_tris`, run `bfm.tri_budget(RUN_ID, <objects>, label="s{S}_cleanup_tris")` on the report: a total over the budget sends cleanup back once with the numbers, before the review. A `<Asset>_high` copy for baking is not part of the asset: leave it out of `<objects>`.
 
 **Closing the modeling stage.** When the stage closes (PASS, or the user accepts the remaining issues), run `bfm.remove_guides()`. It also removes the blockout reference (`BF_Blockout_Ref`). The plan, masks and journal stay on disk, so later silhouette checks still work.
 
@@ -287,7 +289,7 @@ Then ask with `AskUserQuestion`:
 
 ## 3f. Stage prompts for game targets and locomotion
 
-- Texturer, rigger: add ASSET_HELPER and the game target fields to the prompt.
+- Texturer, rigger: add ASSET_HELPER and the game target fields to the prompt. When the modeler kept a high-poly copy (`<Asset>_high` collection), name it in the texturer's prompt: it bakes normal and AO from it with `bfa.bake_from_high`.
 - Texturer with user or generated references and a request to texture from them: say so in the stage goal ("project the references, then fix unseen areas, then bake").
 - Animator and its reviewer: the gait fields, and the rigger's foot-contact bone for each foot (from the rigger's report).
 - With research on: give the texturer the picked photos for coat or surface colour, pattern and how fur lies; give the rigger and animator the photos for joint positions and posture.
@@ -296,7 +298,7 @@ Then ask with `AskUserQuestion`:
 ## 3g. Export (game targets only)
 
 After the last stage closes and before the final review:
-1. `bfa.game_report(<meshes>, armature=<rig or None>, budget_tris=<brief>, max_influences=4, max_materials=<brief>, max_bones=<brief>)`.
+1. `bfa.game_report(<meshes>, armature=<rig or None>, budget_tris=<brief>, max_influences=4, max_materials=<brief>, max_bones=<brief>)`. It stays the final check of the budget (the modeling gates use `bfm.tri_budget`); `<meshes>` never includes the `<Asset>_high` bake source.
 2. Each issue has an owner: transforms and triangles → modeler; UVs, materials, procedural nodes → texturer; bones, weights, influences → rigger; actions → animator. Send each owner its issues in one fix round (`SendMessage`, same rules as 3d, snapshot first). Then run the report again. Issues left after that: ask the user whether to export anyway.
 3. `bfa.export_asset(RUN_ID, <meshes>, armature=<rig>, engine=<brief>, fmt=<brief>)`. Compare its `reimport` with the scene: same mesh count (rigid parts are separate objects unless the model was assembled with `game=True`, which a game target must use), triangles within 5%, bones equal to the deform bone count, every action present, images embedded. A mismatch goes in the final report as an issue.
 4. The export file path goes into the final report under Result.

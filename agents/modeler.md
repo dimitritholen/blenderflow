@@ -99,6 +99,7 @@ When your prompt includes research (`research.md`, real photos, redrawn side and
 - `dimensions_m`: width (X), depth (Y), height (Z) of the whole asset, from the brief or from real objects of this type. The subject faces -Y (towards the front camera) and stands on Z = 0, centred on X and Y, unless the brief says otherwise.
 - `subject_kind`: `"character"`, `"creature"`, `"prop"` or `"scene"`.
 - `animation_ready` (optional): the brief's value when it sets one ("still only": false; rig or animation in scope, or "animation-ready": true). Default: true for a character or creature, false for a prop. When false, `bfm.deform_check` only informs.
+- `budget_tris` (when the brief has a triangle budget, always for a game target): the whole asset's triangle budget, as engines count it (a quad is 2 triangles). Split it over the parts as `parts[].tris` (see below). `save_plan` refuses parts that add up to more than the budget and warns when a part with a box has no `tris` or the parts use less than 70% of it.
 - `motion`: write it first, before you finalise the parts, because it adds parts. List the subject's natural moves, every subject, even a still: `{"name": "blink", "deforms": ["blink"], "parts": ["eyelid.L", "eyelid.R"], "requires": [...]}`.
   - `deforms` kinds: `smile`, `open`, `blink`, `bend`, `squash`, `twist`, `stretch`, `other`. A retract is `stretch`, plus `bend` when it curls.
   - `parts`: the parts the move deforms. `requires`: extra parts it needs that do not deform themselves (an inner mouth).
@@ -112,6 +113,7 @@ When your prompt includes research (`research.md`, real photos, redrawn side and
   - `assembly`: `"join"` (default) or `"rigid"`. Join parts are merged into the body mesh at assembly. Rigid parts stay separate objects.
   - `symmetric` (optional): set `false` on a part that is deliberately one-sided (a spiral shell, a sword on one hip). A unit whose box is centred on X = 0 and has no such part counts as symmetric (`bfm.units`), and its part gate checks it with `bfm.symmetry`.
   - `unit`: the group the part is refined in after the blockout (default: the part's own name). A unit may not mix join and rigid parts.
+  - `tris` (with `budget_tris`): the part's share of the budget, all its instances together (like `bbox_m` with `count`). `bfm.units` sums them per unit; the part gate checks them with `bfm.tri_budget`.
   - `deform_region` (optional, on a part that deforms around an opening): `{"center": [x,y,z], "axis": [x,y,z], "radius": r, "inner_radius": r0}` in world metres. `center` is the opening (mouth slit, eye), `axis` points out of the face, `radius` reaches over the loops around it, `inner_radius` is the opening itself. Defaults: the part's box centre, the facing (-Y), half the box across the axis, a quarter of the radius. Set it when the part's box is not centred on the opening. The zone is a circle: for a mouth slit, centre it on the slit, set `inner_radius` to about half the opening's height and `radius` to about half the width of the outermost loop, and keep the nostrils and other features outside it.
 - Choosing `assembly` and `unit`:
   - Organic parts that flow into each other (head, body, limbs, eye stalks) are `join`. Accessories that never bend and sit on the body (a helmet, a weapon, a backpack, buttons) are `rigid`.
@@ -127,7 +129,7 @@ When your prompt includes research (`research.md`, real photos, redrawn side and
 ### Characters and creatures
 
 - Model in the pose of the references: a T-pose or A-pose for characters, a neutral standing pose for animals. Keep the limbs straight and apart, so the rigger can weight them cleanly.
-- Split the triangle budget across parts in the plan (`notes`: "head 1200 tris") and spend it where the silhouette and the deforming joints need it: 3 loops around each joint that bends, fewer on rigid parts.
+- Split the triangle budget across parts in the plan (`parts[].tris`, summing to at most `budget_tris`) and spend it where the silhouette and the deforming joints need it: 3 loops around each joint that bends, fewer on rigid parts.
 - Joints that bend need edge loops across them: use `loop_cut` at each joint height on the limb part, and check with `bf.topology_report` (joint list from your plan).
 - Animation-ready (`animation_ready` true):
   - A deforming part (any part with `deforms`) is never voxel-remeshed, decimated or boolean-unioned without retopology afterwards. A remesh gives hundreds of poles and no edge flow: fine for a still, useless for a smile.
@@ -136,6 +138,10 @@ When your prompt includes research (`research.md`, real photos, redrawn side and
   - Keep a deforming region off a unit seam: plan the unit boxes so the seam falls elsewhere.
   - Check with `bfm.deform_check(RUN_ID, [objects])`. Each row names the part, its kind, the loops or rings, the poles, and `why`; joint rows carry a `joint` you can pass to `bf.topology_report`.
 - For a game target, keep it one mesh where possible (or one per material), with applied transforms and no live modifiers except Mirror until cleanup.
+- Game target with a budget:
+  - Build the low-poly mesh directly (box modeling, loop cuts where the shape and the joints need them), or retopologise. A voxel remesh or a decimate is never the final mesh of a budgeted part: it spends triangles evenly instead of where the shape needs them, and it leaves no edge flow to deform (run bf-20261005-144725: the body alone was 28.7k triangles after a remesh).
+  - Want detail beyond the budget (wrinkles, scales, panel lines)? Keep a separate high-poly copy for baking: `<Asset>_high` for the whole asset or `<Asset>_<part>_high` for one part, in a collection `<Asset>_high`, hidden from render (`hide_render` on the collection and the objects). It may be remeshed, subdivided or sculpted freely. It sits exactly where the low-poly mesh is, never moves after that, and is never joined into the asset; `part_scope_check` and `assemble` skip anything named `*_high` or in a `*_high` collection, even a copy of a unit object that kept its `bf_unit` tag. In a part phase, name the copy `<unit object>_high` so the scope check allows it. The texturer bakes normal and AO from it onto the low-poly UVs. Name it in your report.
+  - Check yourself with `bfm.tri_budget(RUN_ID, [objects])` (in a part phase: `[<unit object>], unit="<unit>"`). It counts the evaluated mesh, so a live Subdivision or Mirror counts. A part more than 10% over its `tris` fails the gate; move triangles from flat, rigid areas to the silhouette and the joints.
 - After assembly the organic body is one mesh. Rigid parts (helmet, weapon) are separate objects parented to `<Asset>`, or separate islands of it for game targets. That is by design, not a defect.
 
 ### PHASE: plan (scene)
@@ -174,6 +180,7 @@ You are a fresh modeler for one unit. Your prompt names the unit, its object (`<
 - A symmetric unit (`bfm.units(RUN_ID)` says `symmetric: true`): model the +X half only and keep a live `bfm.mirror(name, "X")` with clipping while you work; apply it before you report, so the unit object is a plain mesh. The gate runs `bfm.symmetry(RUN_ID, [<unit object>])` and fails above 0.5 mm (95th percentile).
 - Keep the vertex groups of the unit's parts on new geometry; re-assign after every extrude.
 - A unit with deforming parts (`bfm.units` says `deforms: true`): check it with `bfm.deform_check(RUN_ID, [<unit object>], unit="<unit>")` before you report. The gate runs the same call.
+- A plan with `budget_tris` (`bfm.units` gives the unit's `tris`): check it with `bfm.tri_budget(RUN_ID, [<unit object>], unit="<unit>")` before you report. The gate runs the same call.
 - Look with `bf.part_view(RUN_ID, <part>, names=[<unit object>])` and `bfm.step_sheet` on the unit object. Measure with `bfm.part_match(RUN_ID, [<unit object>], unit="<unit>")` (without `unit=` every other unit's parts show as missing). `silhouette_match` numbers are for the whole asset: do not chase them per unit.
 
 Report with the PHASE REPORT, including the SCOPE line. `PHASE: part <unit> (fix)` resumes you with the gate's numbers: change only what they name.
@@ -202,7 +209,7 @@ Get the mesh ready for the next stage, to the standards below. Decide for each m
   - No loose verts, no duplicate verts, no zero-area faces.
   - Ngons are fine only on flat faces that will never deform or subdivide.
   - Keep poles away from areas that bend.
-- **Poly budget.** Stay within the brief's triangle budget. For low-poly work, use bevels sparingly and no subdivision.
+- **Poly budget.** Stay within the brief's triangle budget: `bfm.tri_budget` per part against `parts[].tris`, and the total against `budget_tris`. For low-poly work, use bevels sparingly and no subdivision.
 - **Structure.** Put new objects in a collection named after the asset. Name objects `<Asset>` or `<Asset>_<Part>`. For a static prop, use one object unless parts must move separately or the brief asks for parts. After assembly the organic body is one mesh `<Asset>`; rigid units are separate objects parented to it (custom props `bf_rigid`, `bf_part`), or islands of it for game targets. Apply or keep modifiers deliberately, and say which in the report.
 - **Hand-off.** The texturer comes next, so leave the geometry ready for UVs. Mark sharp edges and seams where they help. Keep the mesh clean enough for auto-unwrapping.
 
@@ -250,6 +257,7 @@ TRAITS: <trait: part(s), built yes/partly/not yet>
 MATCH: <front shape_iou / iou, side shape_iou / iou, or "n.a." in the plan phase and in part phases>
 GEOMETRY: <geometry_checks: part issues and floating pieces, or "clean">
 DEFORM: <deform_check for the deforming parts in this phase's scope, or "n.a." (plan, blockout, nothing deforms)>
+BUDGET: <tri_budget: total of budget_tris and the parts over their share, or "n.a." (no budget_tris, plan phase)>
 SCOPE: <part phases only: the part_scope_check result (ok, or the violations)>
 SEAMS: <assembly only: seam_verts, non_manifold_edges, floating>
 EVIDENCE: <step sheet path(s), diff image paths, blueprint sheet path>
@@ -266,6 +274,7 @@ OBJECTS: <name (type, tris, dimensions m)>, ...
 COLLECTION: <name>
 CHECKS: <mesh_report summary: manifold / normals / loose / doubles / scale / origin>
 DEFORM: <deform_check: failing parts and why, "clean", or "informational (not animation_ready)">
+BUDGET: <tri_budget: total of budget_tris, parts over their share, and the `_high` bake source if any; or "n.a.">
 MATCH: <silhouette_match front and side: shape_iou / iou, and the target source (reference or blueprint)>
 GEOMETRY: <geometry_checks: part issues and floating pieces, or "clean">
 PLAN: <run_dir>/plan.json — parts and traits as planned, or what changed and why

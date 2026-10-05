@@ -64,6 +64,7 @@ UNIT_TAG = "bf_unit"  # custom property on a unit object (part_split): its unit
 ASSET_TAG = "bf_asset"  # custom property on a unit object: the asset it belongs to
 REF_COLLECTION = "BF_Blockout_Ref"  # the split blockout, kept out of the scene
 SEAM_ATTR = "bf_seam"  # INT point attribute on the assembled mesh: 1 where faces of two units meet
+HIGH_SUFFIX = "_high"  # a high-poly bake source (<Asset>_high, <Asset>_<part>_high, in an <Asset>_high collection)
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CTX = {"run_id": None, "phase": None}
 
@@ -102,6 +103,17 @@ def _obj(name):
     if ob.type != 'MESH':
         raise ValueError(f"{ob.name} is a {ob.type}, not a mesh")
     return ob
+
+
+def _bake_source(ob):
+    """A high-poly copy kept for baking: named *_high or in a *_high collection. It may carry a
+    duplicated unit's bf_unit tag, but it is never a unit object."""
+    return ob.name.endswith(HIGH_SUFFIX) or any(c.name.endswith(HIGH_SUFFIX) for c in ob.users_collection)
+
+
+def _unit_objects():
+    """Objects tagged as unit objects by part_split, without high-poly bake sources."""
+    return [o for o in bpy.data.objects if o.get(UNIT_TAG) is not None and not _bake_source(o)]
 
 
 def _object_mode():
@@ -1186,6 +1198,45 @@ def _motion_check(plan, names, errors, warnings):
     return out
 
 
+def _whole(v):
+    """A positive whole number (bool and float are not)."""
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def _budget_check(plan, errors, warnings):
+    """save_plan's check of the triangle budget: plan ``budget_tris`` and parts[].tris.
+
+    Both are optional, positive whole numbers. With budget_tris set, every part with geometry
+    (a bbox_m; boolean cut-outs have none) should carry ``tris`` (warning), the parts' tris must
+    not add up to more than the budget (error) and should use at least 70% of it (warning).
+    """
+    budget = plan.get("budget_tris")
+    if "budget_tris" in plan and not _whole(budget):
+        errors.append("budget_tris must be a whole number above 0 (triangles, a quad counts 2)")
+        budget = None
+    total, missing = 0, []
+    for p in plan.get("parts", []):
+        if "name" not in p:
+            continue
+        if "tris" in p:
+            if _whole(p["tris"]):
+                total += p["tris"]
+            else:
+                errors.append(f"part {p['name']}: tris must be a whole number above 0 (all its instances)")
+        elif p.get("bbox_m"):
+            missing.append(p["name"])
+    if budget is None:
+        return
+    if missing:
+        warnings.append(f"budget_tris {budget} but no tris on {', '.join(missing)}: split the budget over "
+                        "every part with geometry (parts[].tris), so tri_budget can gate each part")
+    if total > budget:
+        errors.append(f"parts' tris add up to {total}, over budget_tris {budget}")
+    elif total < 0.7 * budget:
+        warnings.append(f"parts' tris add up to {total}, under 70% of budget_tris {budget}: spend the rest "
+                        "where the silhouette and the deforming joints need it")
+
+
 def save_plan(run_id, plan):
     """Validate and store the modeling plan, draw the blueprint guides and a blueprint sheet.
 
@@ -1193,6 +1244,7 @@ def save_plan(run_id, plan):
       "subject": "rabbit", "style": "stylised",
       "subject_kind": "creature",  # character | creature | prop | scene (missing: a warning, for old plans)
       "animation_ready": true,     # optional; default true for a character or creature, false otherwise
+      "budget_tris": 12000,        # optional: the triangle budget of the whole asset (game target)
       "dimensions_m": {"width": x-extent, "depth": y-extent, "height": z-extent},
       "facing": "-Y",            # the subject looks at the FRONT camera
       "parts": [{"name": "head", "technique": "skin", "traits": ["muzzle"],
@@ -1203,6 +1255,8 @@ def save_plan(run_id, plan):
                                       # (default: its own name; eye.L and eye.R can share "eyes")
                  "assembly": "join",  # optional: "join" (default) merges into the body mesh in
                                       # assemble(); "rigid" stays a separate object (hat, shell)
+                 "tris": 1800,        # optional: the part's share of budget_tris, all instances
+                                      # together (count); tri_budget() gates it
                  "deforms": ["smile", "open"],  # optional: how the part must deform (rig or animation
                                       # in scope): smile | open | blink | bend | squash | twist | other
                  "deform_region": {"center": [x, y, z], "axis": [x, y, z], "radius": r, "inner_radius": r0},
@@ -1225,6 +1279,10 @@ def save_plan(run_id, plan):
     vocabulary; a retract is stretch (plus bend when it curls). Every part a move names gets the
     union of its moves' kinds as ``deforms`` in the stored plan; a part's own ``deforms`` must
     agree. Errors: unknown parts, a blink without an eyelid part (a part named *lid*).
+
+    budget_tris and parts[].tris: positive whole numbers (anything else is an error). With
+    budget_tris set, the parts' tris must not add up to more than it (error), should use at
+    least 70% of it (warning), and every part with a bbox_m should have tris (warning).
     """
     if plan.get("kind") == "scene":
         return _save_scene_plan(run_id, plan)
@@ -1266,6 +1324,7 @@ def save_plan(run_id, plan):
             warnings.append(f"part {p['name']} is floating but assembly join: assemble() puts it in the body "
                             "mesh as a loose island; mark it rigid to keep it a separate object")
         errors += [f"part {p['name']}: {e}" for e in _deform_errors(p)]
+    _budget_check(plan, errors, warnings)
     for u in _plan_units(plan):
         mixed = {pp.get("assembly", "join") for pp in plan.get("parts", [])
                  if "name" in pp and (pp.get("unit") or pp["name"]) == u["unit"]}
@@ -2133,7 +2192,8 @@ def geometry_checks(run_id, names, label="geo", unit=None):
 # --------------------------------------------------------------------------
 
 def _plan_units(plan):
-    """Units in plan order: [{"unit", "parts", "assembly", "bbox_m", "symmetric", "deforms"}] (see units())."""
+    """Units in plan order: [{"unit", "parts", "assembly", "bbox_m", "symmetric", "deforms", "tris"}]
+    (see units())."""
     out, by = [], {}
     for p in plan.get("parts", []):
         if "name" not in p:
@@ -2144,9 +2204,11 @@ def _plan_units(plan):
         rec = by.get(u)
         if rec is None:
             rec = by[u] = {"unit": u, "parts": [], "assembly": "rigid", "bbox_m": None, "symmetric": True,
-                           "deforms": False}
+                           "deforms": False, "tris": None}
             out.append(rec)
         rec["parts"].append(p["name"])
+        if _whole(p.get("tris")):
+            rec["tris"] = (rec["tris"] or 0) + p["tris"]
         if p.get("deforms"):
             rec["deforms"] = True
         if p.get("assembly", "join") != "rigid":
@@ -2512,19 +2574,151 @@ def deform_check(run_id, names, unit=None, label="deform", max_poles=0):
     return out
 
 
+# --------------------------------------------------------------------------
+# triangle budget: what the engine will count, per part, against the plan
+# --------------------------------------------------------------------------
+
+BUDGET_TOL = 0.10  # tri_budget: a part may run 10% over its planned tris before it fails
+
+
+def tri_budget(run_id, names, unit=None, label="tris"):
+    """Count triangles as a game engine does (a quad is 2, an n-gon n - 2) per part and per
+    object, on the EVALUATED mesh (live modifiers count: a Subdivision at level 2 is 16x), and
+    compare them with the plan's ``tris`` per part and ``budget_tris`` for the whole.
+
+    Part of a face: the planned part whose vertex group (weight >= 0.5, on the evaluated mesh)
+    holds the most of the face's vertices, as part_split() assigns faces, so a face on a joint
+    counts once. Ties go to the larger summed weight over the face's vertices (a Subdivision
+    interpolates weights, so near a joint the vertices sit in both groups), then to the part
+    listed first in the plan. A face with no vertex in any
+    planned group counts as ``unassigned``. An object without planned groups but named after a
+    part (as part_match matches names: a rigid ``Asset_helmet``) counts whole for that part.
+    So the parts' tris plus unassigned (plus ``outside_unit``) add up to the objects' total.
+    unit: report only that plan unit's parts (one unit object after part_split); faces of
+    other planned parts then count as ``outside_unit``, and ``unit_tris`` (total minus
+    outside_unit: the unit's parts plus unassigned, such as seam caps) is compared with the
+    unit's planned tris (``unit_planned``, x 1.10) instead of the total with budget_tris.
+
+    ok per part: tris <= planned x 1.10 (BUDGET_TOL: up to 10% over is redistribution, more is
+    a fail); a part without planned tris is not judged. The total fails when it is over
+    budget_tris (no tolerance: the budget is the brief's number), or for a unit over its
+    planned sum x 1.10. Unassigned faces are a warning: tris nobody planned for.
+    A plan without budget_tris reports the counts only: ok is true and a note says why.
+    Returns {ok, total, budget, parts: [{part, tris, planned, ratio, ok}], objects:
+    [{object, tris}], unassigned, outside_unit, unit_tris, unit_planned, total_ok, warnings,
+    notes, json}; saves <review_dir>/<label>.json. A part row over its share also has ``why``.
+    """
+    plan = _load_plan(run_id)
+    bf = _bf()
+    objs = [ob for ob in bf._objects(names) if ob.type == 'MESH']
+    order = [p["name"] for p in plan.get("parts", []) if "name" in p]
+    rank = {n: i for i, n in enumerate(order)}
+    planned = {p["name"]: p["tris"] for p in plan.get("parts", []) if "name" in p and _whole(p.get("tris"))}
+    only = None
+    if unit is not None:
+        only = next((u["parts"] for u in _plan_units(plan) if u["unit"] == unit), None)
+        if only is None:
+            raise ValueError(f"plan has no unit '{unit}'")
+    budget = plan.get("budget_tris") if _whole(plan.get("budget_tris")) else None
+    dg = bpy.context.evaluated_depsgraph_get()
+    counts = {n: 0 for n in order}
+    obj_rows, unassigned = [], 0
+    for ob in objs:
+        bm = bmesh.new()
+        bm.from_object(ob, dg)  # evaluated, vertex group weights kept
+        try:
+            gi = {g.index: g.name for g in ob.vertex_groups if g.name in rank}
+            dl = bm.verts.layers.deform.active
+            whole = None if gi and dl is not None else _named_part(ob, order)
+            n_ob = 0
+            for f in bm.faces:
+                t = len(f.verts) - 2
+                n_ob += t
+                if whole is not None:
+                    counts[whole] += t
+                    continue
+                if not gi or dl is None:
+                    unassigned += t
+                    continue
+                held, wsum = {}, {}
+                for v in f.verts:
+                    for k, w in v[dl].items():
+                        if k in gi:
+                            wsum[gi[k]] = wsum.get(gi[k], 0.0) + w
+                            if w >= 0.5:
+                                held[gi[k]] = held.get(gi[k], 0) + 1
+                if not held:
+                    unassigned += t
+                    continue
+                part = min(held, key=lambda n: (-held[n], -wsum[n], rank[n]))
+                counts[part] += t
+        finally:
+            bm.free()
+        obj_rows.append({"object": ob.name, "tris": n_ob})
+    total = sum(r["tris"] for r in obj_rows)
+    warnings, notes, rows = [], [], []
+    judged = budget is not None
+    for n in order:
+        if only is not None and n not in only:
+            continue
+        want = planned.get(n)
+        row = {"part": n, "tris": counts[n], "planned": want,
+               "ratio": round(counts[n] / want, 3) if want else None}
+        over = want is not None and counts[n] > want * (1 + BUDGET_TOL)
+        row["ok"] = not (over and judged)
+        if over:
+            row["why"] = (f"{counts[n]} tris, {row['ratio']}x the planned {want} "
+                          f"(more than {int(100 * BUDGET_TOL)}% over)")
+            if not judged:
+                notes.append(f"{n}: {row['why']}")
+        rows.append(row)
+    outside, unit_tris, cap = 0, None, budget
+    if only is not None:
+        outside = sum(c for n, c in counts.items() if n not in only)
+        unit_tris = total - outside  # the unit's parts plus unassigned (seam caps, overlap ring)
+        cap = sum(planned[n] for n in only if n in planned) or None
+        total_ok = not judged or cap is None or unit_tris <= cap * (1 + BUDGET_TOL)
+    else:
+        total_ok = not judged or total <= budget
+    if unassigned:
+        warnings.append(f"{unassigned} tris in no planned part (unassigned): assign them a part, "
+                        "or plan for them")
+    if not judged:
+        notes.insert(0, "the plan has no budget_tris: counts only, nothing is judged")
+    elif not total_ok:
+        warnings.append(f"unit {unit}: {unit_tris} tris, over its planned {cap} by more than "
+                        f"{int(100 * BUDGET_TOL)}%" if only is not None
+                        else f"total {total} tris over budget_tris {budget}")
+    out = {"ok": all(r["ok"] for r in rows) and total_ok, "total": total, "budget": budget,
+           "unit": unit, "unit_tris": unit_tris, "unit_planned": cap if only is not None else None,
+           "total_ok": total_ok, "tolerance": BUDGET_TOL, "parts": rows, "objects": obj_rows,
+           "unassigned": unassigned, "outside_unit": outside, "warnings": warnings, "notes": notes}
+    path = os.path.join(bf.run_dir(run_id, "review"), f"{label}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, indent=1)
+    out["json"] = bf._p(path)
+    failing = [r["part"] for r in rows if not r["ok"]]
+    _write_journal(f"- tri_budget({label}): {total} tris" + (f" of {cap}" if cap else "")
+                   + (f", over: {', '.join(failing)}" if failing else "")
+                   + ("" if total_ok else ", total over budget"))
+    return out
+
+
 def units(run_id):
     """The plan's refinement units, in plan order.
 
     A unit is what one modeler agent refines on its own after the blockout gate: the parts
     whose ``unit`` names it. Without ``unit`` every part is its own unit; a mirrored pair
     (eye.L / eye.R) or parts that must be shaped together share one.
-    Returns [{"unit", "parts", "assembly", "bbox_m", "symmetric", "deforms"}]. symmetric: the unit's box is
+    Returns [{"unit", "parts", "assembly", "bbox_m", "symmetric", "deforms", "tris"}]. symmetric: the unit's box is
     centred on X = 0 (within 5% of its width) and no part sets ``symmetric: false`` (a spiral
     shell, a sword on one hip); such a unit is modelled as +X with a live Mirror and gated
     with symmetry(). assembly is "rigid" only when every
     part of the unit is rigid (save_plan refuses a unit that mixes join and rigid parts);
     bbox_m is the union of the parts' bbox_m, None when no part has one (boolean cut-outs).
     deforms: a part of the unit lists ``deforms``; gate the unit with deform_check().
+    tris: the sum of the unit's parts' planned ``tris`` (parts without one add nothing), None
+    when no part has one; gate the unit with tri_budget().
     """
     return _plan_units(_load_plan(run_id))
 
@@ -2605,7 +2799,7 @@ def part_split(run_id, source, asset=None, overlap_rings=1, why=None):
     _object_mode()
     objs = [_obj(n) for n in ([source] if isinstance(source, str) else source)]
     asset = _asset_name(plan, asset, objs[0].name)
-    done = sorted(o.name for o in bpy.data.objects if o.get(UNIT_TAG) is not None and o.get(ASSET_TAG) == asset)
+    done = sorted(o.name for o in _unit_objects() if o.get(ASSET_TAG) == asset)
     if done:
         return {"ok": False, "error": f"asset {asset} is already split", "objects": done,
                 "hint": "assemble() first, or pass another asset="}
@@ -2792,16 +2986,18 @@ def part_scope_check(run_id, before, unit):
 
     Allowed: changes to the unit's object (bf_unit == unit), and objects added, changed or
     removed whose name starts with that object's name (helpers the unit made, such as
-    ``Rabbit_eyes_lid``), unless they are another unit's object. Everything else that changed,
+    ``Rabbit_eyes_lid``, or a ``Rabbit_eyes_high`` bake source), unless they are another
+    unit's object. A high-poly bake source (named *_high or in a *_high collection) is never
+    taken for a unit object, even when it is a copy that kept the bf_unit tag. Everything else that changed,
     appeared or disappeared is a violation. Returns {"ok", "unit", "object", "changed",
     "added", "removed", "violations": [{"object", "change"}]}.
     """
     if unit not in {u["unit"] for u in units(run_id)}:
         raise ValueError(f"unit '{unit}' is not in the plan: {[u['unit'] for u in units(run_id)]}")
-    own = sorted(o.name for o in bpy.data.objects if o.get(UNIT_TAG) == unit)
+    own = sorted(o.name for o in _unit_objects() if o.get(UNIT_TAG) == unit)
     if not own:
         return {"ok": False, "unit": unit, "error": f"no object has bf_unit = '{unit}': run part_split first"}
-    other_units = {o.name for o in bpy.data.objects if o.get(UNIT_TAG) is not None and o.get(UNIT_TAG) != unit}
+    other_units = {o.name for o in _unit_objects() if o.get(UNIT_TAG) != unit}
     now = part_fingerprint()
 
     def allowed(n):
@@ -2855,7 +3051,7 @@ def assemble(run_id, asset=None, game=False, seam_smooth=0.5, seam_width=None, w
     plan = _load_plan(run_id)
     plan_units = _plan_units(plan)
     _object_mode()
-    cands = [o for o in bpy.data.objects if o.get(UNIT_TAG) is not None and o.type == 'MESH']
+    cands = [o for o in _unit_objects() if o.type == 'MESH']
     if asset is None:
         assets = sorted({o.get(ASSET_TAG) for o in cands})
         asset = assets[0] if len(assets) == 1 else _asset_name(plan)

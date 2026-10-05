@@ -34,4 +34,9 @@ Read by the blenderflow reviewer for the `texturing` domain. In a DELTA review, 
 
 ## Game targets
 
-When the brief names a game engine or export format, run `bfa.game_report([objects])` (MODEL check only; the rig comes later). A material with `non_exportable_nodes` (procedural nodes that were not baked): MAJOR. More materials than the brief allows: MAJOR. Missing UVs: BLOCKER. Look at the baked textures on the model in the presentation set: seams, smearing from projection in hidden areas, and colour shifts against the original look: MAJOR when visible at normal distance.
+When the brief names a game engine or export format, run `bfa.game_report([objects])` (MODEL check only; the rig comes later). A "glTF Material Output" group node is the glTF occlusion slot, not a procedural node. A material with `non_exportable_nodes` (procedural nodes that were not baked): MAJOR. More materials than the brief allows: MAJOR. Missing UVs: BLOCKER. Look at the baked textures on the model in the presentation set: seams, smearing from projection in hidden areas, and colour shifts against the original look: MAJOR when visible at normal distance.
+
+**High-to-low bake** (the modeler kept a `<Asset>_high` source):
+- The low-poly material has a baked normal map: an Image Texture into a Normal Map node (tangent space, the mesh's UV map) into the Principled Normal input. Missing: MAJOR. Its image is Non-Color (`bf.material_report`); sRGB: MAJOR.
+- AO, when baked, is in `<run_dir>/bake/` and reaches the glTF occlusion slot or is named in the report for the engine to wire. Missing when the brief asked for it: MINOR.
+- Render the low-poly mesh in the target engine with `light="review"` from the front and from a grazing angle (add both as `closeups` of the presentation set). Visible seams along UV island borders, waviness, stair-stepping or black patches where rays missed the high mesh: MAJOR when visible at normal distance, else MINOR. Name the island or region.
