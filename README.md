@@ -1,3 +1,5 @@
+> **Archived.** Built in October 2026 as a Claude Code plugin that runs a build, review and fix loop against a live Blender, with separate agents for modelling, texturing, rigging, animation and lighting. Development stopped at version 0.9.0. No longer maintained.
+
 # blenderflow
 
 A Claude Code plugin that runs a multi-agent **build → review → fix** loop against a running Blender.
@@ -63,7 +65,7 @@ The modeler works in small steps with `bf_model.py` operations and writes every 
 
 ### Why these checks
 
-The modeling checks follow recent benchmarks of frontier models building Blender geometry through code and the Blender MCP (3DHarnessBench, 3DCodeBench, Thinking in Blender, 2026):
+The modeling checks were inspired by 2026 papers on models building 3D geometry through code (3DHarnessBench, 3DCodeBench, Thinking in Blender). The findings below were not re-checked against those papers when this repository was archived:
 
 - **Part-level measurements** (a target box and count per part) gave the clearest gains in geometry and topology, more than whole-object measurements alone.
 - **Camera information with every image** helped more than grid overlays, so every sheet carries a caption with each panel's direction, projection and scale, and no grid.
@@ -113,26 +115,13 @@ CLEANUP: <temp objects removed, scene state restored: yes/no>
   claude plugin marketplace add ra100/blender-claude-plugin
   ```
 
-- **git**, with read access to this private repository (see below).
+- **git**, which Claude Code uses to clone this repository.
 - **No other runtime.** blenderflow ships no hooks and no executables. The helpers are Python that runs inside Blender's own interpreter, and the OpenRouter client runs as a separate process with that same interpreter, so it works the same on Windows, macOS and Linux.
 - **Optional: an OpenRouter account with credits**, for reference images.
 
-## Install (private marketplace)
+## Install
 
-This repository is private. Claude Code clones it with your machine's existing git credentials and never prompts, so set up access first.
-
-**HTTPS, recommended for GitHub:**
-
-```
-gh auth login
-gh auth setup-git
-```
-
-If you have no GitHub SSH key, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` so Claude Code skips the SSH probe. A `GITHUB_TOKEN` in the environment alone does not authenticate the clone. It works only through a credential helper, such as the one `gh auth setup-git` installs.
-
-**SSH:** the key must load without a passphrase prompt, for example through `ssh-agent`, and `github.com` must already be in `known_hosts`.
-
-Then add the marketplace and install:
+Add the marketplaces and install:
 
 ```
 claude plugin marketplace add ra100/blender-claude-plugin
@@ -148,8 +137,6 @@ To update later:
 claude plugin marketplace update blenderflow-marketplace
 claude plugin update blenderflow@blenderflow-marketplace
 ```
-
-Background auto-update for a private marketplace needs a credential helper that answers without prompting. `gh auth setup-git` covers this.
 
 ### Permissions
 
@@ -248,7 +235,7 @@ Most of a run's cost comes from three things: how many reviews run, how many ima
 - **Fix rounds only for BLOCKER and MAJOR.** MINOR issues are reported, not looped on.
 - **DELTA reviews in fix rounds.** Only the earlier issues and the checks a change touched; the critic is skipped when nothing visible changed.
 - **Cheap renders.** Workbench for geometry, rigging and animation reviews; the target engine only for texturing, lighting and the final review, at 512 px, 16 samples, denoised, with a 20 s limit per Cycles render.
-- **Contact sheets.** Views, silhouettes, close-ups, poses and frames are stitched into one image each. One 2×2 sheet of 512 px views costs about as many tokens as 1.3 single 900 px renders did.
+- **Contact sheets.** Views, silhouettes, close-ups, poses and frames are stitched into one image each.
 - **Render cache.** A render of an identical scene state with identical parameters is reused (`"cached": true`). The key covers the scene fingerprint plus lights, world, cameras, colour management, modifier settings and hair curves.
 - **Lean agents.** The reviewer reads only the check files for its domains (`skills/build/checks/`). Specialists preload one blender-skills skill and load others only when needed. `bf.slim` saves full reports as JSON and returns only what needs attention.
 - **Measured.** The log records tokens, tool uses and time per spawn, and the final report sums them per stage.
